@@ -401,6 +401,8 @@ def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False
         })
 
     offenders = [b for b in batches if b["voidCount"] > 0]
+    total_void = sum(b["voidCount"] for b in offenders)
+    summary = f"作废 {total_void} 条 · 涉及 {len(offenders)} 个批次 · 共扫描 {len(batches)} 个批次"
 
     if dry:
         log("接口返回 %d 个批次（近 %d 天），其中 %d 个有作废"
@@ -440,16 +442,15 @@ def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False
         write_json(STATE_FILE, next_state)
         state.update(next_state)
     if baseline:
-        log("已建立基线：%d 个批次，其中 %d 个已有作废。之后只提醒新增的作废。"
-            % (len(batches), len(offenders)))
+        log("已建立基线：" + summary)
     elif alerts:
         notifier.push(alerts)
-        log("发现 %d 个批次有作废：%s" % (
-            len(alerts), "、".join("%s(%d单)" % (a["batchNo"], a["voidCount"]) for a in alerts)))
+        log(summary + " · 本轮提醒：" + "、".join(
+            "%s(当前%d条)" % (a["batchNo"], a["voidCount"]) for a in alerts))
     else:
-        log("扫描完成：%d 个批次，%d 个有作废，无新增" % (len(batches), len(offenders)))
+        log("扫描完成：" + summary + " · 无新增")
     return {"status": "ok", "rows": len(batches), "offenders": len(offenders),
-            "alerts": len(alerts), "void_batches": offenders}
+            "alerts": len(alerts), "void_batches": offenders, "summary": summary}
 
 
 def extract_orders(data):
@@ -552,7 +553,7 @@ def monitor(cfg):
         return 0
 
     if not PROFILE_DIR.exists() or not any(PROFILE_DIR.iterdir()):
-        log("还没登录过。请先双击「1-首次登录.bat」完成一次登录，再启动监控。")
+        log("还没登录过。请先在桌面版点击「登录方果」完成登录，再启动监控。")
         return 1
 
     state = read_json(STATE_FILE, {})
@@ -609,7 +610,7 @@ def run_once(cfg, dump=False):
                 pass
 
     if result.get("status") == "login":
-        log("页面没有登录状态：请先运行「1-首次登录.bat」登录一次。")
+        log("页面没有登录状态：请先在桌面版点击「登录方果」重新登录。")
         return 1
     if result.get("status") == "error":
         log("这次没取到数据，看上面日志里的原因。")
