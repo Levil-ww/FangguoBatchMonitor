@@ -236,9 +236,11 @@ def dashboard(app, root, icon, corners):
            116, "nav").pack(side="bottom")
     navigate(0)
     root.update_idletasks()
-    width = max(852, root.winfo_reqwidth())
+    min_width = max(852, root.winfo_reqwidth())
+    # Leave space for the log scrollbar and longer batch counts at startup.
+    width = max(880, min_width)
     height = max(560, root.winfo_reqheight())
-    root.minsize(width, height - 60)
+    root.minsize(min_width, height - 60)
     root.geometry(f"{width}x{height}")
 
 
