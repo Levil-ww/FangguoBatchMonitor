@@ -30,6 +30,7 @@ def paint(button, tone):
         "plain": (WHITE, "#c6d4e3", INK),
         "green": (GREEN, GREEN, WHITE),
         "stop": ("#d94754", "#d94754", WHITE),
+        "danger": ("#fff5f5", "#efbdc5", "#bd3949"),
         "nav": (NAV, NAV, WHITE),
         "selected": ("#09998c", "#09998c", WHITE),
     }[tone]
@@ -119,6 +120,38 @@ def setting_field(parent, variable, limits=None):
         arrow.bind("<Button-1>", lambda e: field.event_generate("<Button-1>", x=5, y=5))
     field.pack(side="left", fill="both", expand=True)
     return frame, field
+
+
+def center_on_open(win, parent=None):
+    """Position the decorated Windows frame once, including deferred tray restores."""
+    if sys.platform != "win32":
+        return
+    from ctypes.wintypes import RECT, HWND
+    user = ctypes.windll.user32
+
+    def frame(widget):
+        rect = RECT()
+        hwnd = HWND(user.GetParent(widget.winfo_id()))
+        if not user.GetWindowRect(hwnd, ctypes.byref(rect)):
+            raise ctypes.WinError()
+        return rect
+
+    def mapped(event):
+        if event.widget is not win:
+            return
+        win.unbind("<Map>", binding)
+        box = frame(win)
+        if parent:
+            area = frame(parent)
+        else:
+            area = RECT()
+            if not user.SystemParametersInfoW(48, 0, ctypes.byref(area), 0):
+                area = RECT(0, 0, win.winfo_screenwidth(), win.winfo_screenheight())
+        x = area.left + max(0, (area.right - area.left - (box.right - box.left)) // 2)
+        y = area.top + max(0, (area.bottom - area.top - (box.bottom - box.top)) // 2)
+        win.geometry(f"+{x}+{y}")
+
+    binding = win.bind("<Map>", mapped, add="+")
 
 
 def dashboard(app, root, icon, corners):
@@ -214,8 +247,15 @@ def dashboard(app, root, icon, corners):
     app.history.tag_configure("detail", lmargin2=detail_start)
     app.history.tag_configure("extra", lmargin1=detail_start, lmargin2=detail_start)
     nav = []
+    current = 0
+
+    def select(index):
+        for i, btn in enumerate(nav):
+            paint(btn, "selected" if i == index else "nav")
 
     def navigate(index):
+        nonlocal current
+        current = index
         settings.pack_forget()
         history.pack_forget()
         if index != 1:
@@ -223,14 +263,25 @@ def dashboard(app, root, icon, corners):
         if index != 2:
             history.pack(fill="both", expand=True)
         app.title.configure(text=["批次作废监控", "运行记录", "监控设置"][index])
-        for i, btn in enumerate(nav):
-            paint(btn, "selected" if i == index else "nav")
+        select(index)
+
+    def manage():
+        select(3)
+        try:
+            app.manage_data()
+        finally:
+            if root.winfo_exists():
+                select(current)
     for i, title in enumerate(["⌂    监控首页", "◷    运行记录", "⚙    监控设置"]):
         btn = action(side, title, lambda n=i: navigate(n), 116, "nav", 43)
         btn.pack(pady=3)
         nav.append(btn)
     if MAC:
         action(side, "退出监控", app.close, 116, "nav").pack(side="bottom")
+    else:
+        data = action(side, "▤    数据管理", manage, 116, "nav", 43)
+        data.pack(pady=3)
+        nav.append(data)
     action(side, "ⓘ    关于方果", lambda: messagebox.showinfo("关于方果",
            "方果 · 批次作废监控\n\n"+("从程序坞恢复窗口，⌘Q 退出。" if MAC else "单击托盘图标恢复窗口，右键可退出监控。"), parent=root),
            116, "nav").pack(side="bottom")
@@ -242,6 +293,42 @@ def dashboard(app, root, icon, corners):
     height = max(560, root.winfo_reqheight())
     root.minsize(min_width, height - 60)
     root.geometry(f"{width}x{height}")
+
+
+def data_dialog(win, icon, path, version, open_folder, clean):
+    win.withdraw()
+    win.title("数据管理")
+    win.transient(win.master)
+    win.iconbitmap(str(icon))
+    win.resizable(False, False)
+    win.configure(bg=BG, padx=16, pady=15)
+    header = tk.Frame(win, bg=BG)
+    header.pack(fill="x", pady=(0, 12))
+    label(header, "▤   数据管理", 14, INK, True).pack(side="left")
+    label(header, f"数据格式版本 {version}", 10, MUTED).pack(side="right")
+    card, body = panel(win, padx=16, pady=2)
+    card.pack(fill="both", expand=True)
+    rows = [
+        ("当前用户数据", str(path), "打开数据目录", open_folder, "green"),
+        ("浏览器缓存", "保留登录资料、监控设置和提醒记录。", "清除缓存", lambda: clean(False), "plain"),
+        ("恢复出厂设置", "删除本机监控数据并关闭自启，下次需重新登录。", "恢复出厂设置", lambda: clean(True), "danger"),
+    ]
+    for i, (title, description, caption, command, tone) in enumerate(rows):
+        if i:
+            tk.Frame(body, bg=LINE, height=1).pack(fill="x")
+        row = tk.Frame(body, bg=WHITE)
+        row.pack(fill="x", pady=14)
+        action(row, caption, command, 124, tone).pack(side="right", padx=(18, 0))
+        label(row, title, 11, INK, True).pack(anchor="w")
+        label(row, description, 10, MUTED, wraplength=430, justify="left").pack(anchor="w", pady=(4, 0))
+    label(win, "清除缓存或恢复出厂设置前，请先停止监控。", 10, MUTED).pack(anchor="w", pady=(11, 0))
+    win.bind("<Escape>", lambda event: win.destroy())
+    win.update_idletasks()
+    center_on_open(win, win.master)
+    win.deiconify()
+    win.grab_set()
+    win.focus_set()
+    win.wait_window()
 
 
 def scroll_text(parent, height, bg):

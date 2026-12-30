@@ -1,5 +1,6 @@
 # 本机运行产物，不要提交
 edge-profile/
+chrome-profile/
 state.json
 config.json
 dump/
@@ -12,3 +13,5 @@ dist/
 *.spec
 *.exe
 !FangguoMonitor.spec
+
+.venv-mac/
