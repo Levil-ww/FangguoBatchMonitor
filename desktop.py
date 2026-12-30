@@ -251,7 +251,7 @@ class App:
 
     def preview(self):
         self.show(f.format_alert_text(dict(batchNo="A001", voidCount=1, note="新增条码",
-                  orders=[dict(tid="DEMO-01", barCode="000001")])), True)
+                  orders=[dict(tid="DEMO-01", barCode="000001", position=7)])), True)
 
     def show(self,msg,preview=False):
         if preview or not self.popup or not self.popup.winfo_exists():

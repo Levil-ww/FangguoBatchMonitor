@@ -3,6 +3,42 @@ from changes import reconcile
 
 
 class Changes(unittest.TestCase):
+    def test_positions_sort_across_interleaved_orders(self):
+        import fgmon as f
+        from unittest.mock import Mock
+        page = Mock()
+        page.evaluate.return_value = {"json": {"code": 0, "data": [
+            {"barcode": c} for c in "abcdefg"]}}
+        alert = dict(batchNo="A", voidCount=3, orders=[
+            dict(tid="one", barCode="g"), dict(tid="two", barCode="d"),
+            dict(tid="one", barCode="b")])
+        f.attach_positions(page, alert)
+        page.evaluate.assert_called_once_with(f.API_JS, dict(
+            url=f.BATCH_ROWS_API, payload={"batchNo": "A"}, method="GET"))
+        msg = f.format_alert_text(alert)
+        self.assertIn("批次 A  序号 2、4、7 · 当前作废 3 条", msg)
+        self.assertIn("one（条码 b）、two（条码 d）、one（条码 g）", msg)
+
+    def test_numeric_positions_and_unknown_last(self):
+        import fgmon as f
+        alert = dict(batchNo="A", voidCount=3, orders=[
+            dict(tid="two", barCode="x"), dict(tid="one", barCode="b", position=10),
+            dict(tid="one", barCode="a", position=2)])
+        msg = f.format_alert_text(alert)
+        self.assertIn("序号 2、10、—", msg)
+        self.assertIn("one（条码 a、b）、two（条码 x）", msg)
+
+    def test_missing_positions_preserve_alert(self):
+        import fgmon as f
+        from unittest.mock import Mock, patch
+        alert = dict(batchNo="A", voidCount=2, orders=[
+            dict(tid="one", barCode=c) for c in "ab"])
+        with patch.object(f, "log"), patch.object(f, "api_call", return_value=("error", {})):
+            f.attach_positions(Mock(), alert)
+        msg = f.format_alert_text(alert)
+        self.assertIn("序号 —、—", msg)
+        self.assertIn("条码 a、b", msg)
+
     def test_scan_counts_barcodes_and_batches_separately(self):
         import fgmon as f
         from unittest.mock import Mock, patch

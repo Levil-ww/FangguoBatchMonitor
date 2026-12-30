@@ -76,6 +76,51 @@ def panel(parent, fill=WHITE, edge=LINE, padx=18, pady=14):
     return canvas, inner
 
 
+def setting_switch(parent, title, variable):
+    def track(on):
+        image = Image.new("RGBA", (114, 60))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((0, 0, 101, 59), radius=30, fill=GREEN if on else "#94a7bb")
+        x = 48 if on else 6
+        draw.ellipse((x, 6, x+47, 53), fill=WHITE)
+        return ImageTk.PhotoImage(image.resize((38, 20), Image.Resampling.LANCZOS))
+
+    off, on = track(False), track(True)
+    switch = tk.Checkbutton(parent, text=title, variable=variable, image=off, selectimage=on,
+                            indicatoron=False, compound="left", bg=WHITE, selectcolor=WHITE,
+                            activebackground=WHITE, fg=INK, bd=0, relief="flat", cursor="hand2")
+    switch.photos = off, on
+    return switch
+
+
+def setting_field(parent, variable, limits=None):
+    # Keep native keyboard and validation behavior inside a shared rounded border.
+    frame, inner = panel(parent, WHITE, "#c6d4e3", padx=6, pady=2)
+    kind = "Spinbox" if limits else "Combobox"
+    style = ttk.Style(parent)
+    name = "Settings.T" + kind
+    style.layout(name, [(kind + ".textarea", {"sticky": "nswe"})])
+    style.configure(name, foreground=INK, background=WHITE, fieldbackground=WHITE)
+    style.map(name, foreground=[("disabled", MUTED)], fieldbackground=[("disabled", WHITE),
+                                                                       ("readonly", WHITE)])
+    opts = dict(textvariable=variable, style=name, width=7, justify="center", font=(FONT, 10))
+    if limits:
+        field = ttk.Spinbox(inner, from_=limits[0], to=limits[1], **opts)
+        for side, symbol, event in [("left", "−", "<<Decrement>>"), ("right", "+", "<<Increment>>")]:
+            tk.Button(inner, text=symbol, font=(FONT, 10, "bold"), fg=GREEN, bg=WHITE,
+                      activebackground=BG, activeforeground=GREEN, relief="flat", bd=0,
+                      padx=0, pady=0, width=2, cursor="hand2", repeatdelay=450, repeatinterval=90,
+                      command=lambda e=event: field.event_generate(e)).pack(side=side)
+    else:
+        field = ttk.Combobox(inner, state="readonly", values=("自动", "Edge", "Chrome"), **opts)
+        arrow = tk.Canvas(inner, width=22, height=22, bg=WHITE, highlightthickness=0)
+        arrow.place(relx=1, rely=0.5, anchor="e")
+        arrow.create_line(6, 9, 11, 14, 16, 9, fill=MUTED, width=2)
+        arrow.bind("<Button-1>", lambda e: field.event_generate("<Button-1>", x=5, y=5))
+    field.pack(side="left", fill="both", expand=True)
+    return frame, field
+
+
 def dashboard(app, root, icon, corners):
     root.configure(bg=BG)
     side = tk.Frame(root, bg=NAV, padx=8, pady=19)
@@ -108,35 +153,38 @@ def dashboard(app, root, icon, corners):
     label(footer, "关闭窗口后继续运行，⌘Q 退出" if MAC else "关闭窗口后继续在托盘运行", 9, MUTED).pack(side="right")
 
     settings, box = panel(page, padx=14, pady=11)
-    label(box, "⚙   监控设置", 12, INK, True).pack(anchor="w", pady=(0, 12))
-    browser = tk.Frame(box, bg=WHITE)
-    browser.pack(side="top", anchor="w", pady=(0, 10))
-    label(browser, "登录浏览器").pack(side="left")
-    app.browser_box = ttk.Combobox(browser, textvariable=app.browser, state="readonly",
-                                   values=("自动", "Edge", "Chrome"), width=9)
-    app.browser_box.pack(side="left", padx=10)
-    tk.Checkbutton(browser, text="开机自动启动监控", variable=app.autostart, bg=WHITE,
-                   activebackground=WHITE, fg=INK, cursor="hand2").pack(side="left", padx=(12, 0))
+    heading = tk.Frame(box, bg=WHITE)
+    heading.pack(fill="x", pady=(0, 8))
+    label(heading, "⚙   监控设置", 12, INK, True).pack(side="left")
+    for title, var in [("提示音", app.sound), ("开机自动启动监控", app.autostart)]:
+        setting_switch(heading, title, var).pack(side="right", padx=(18, 0))
+    tk.Frame(box, height=1, bg=LINE).pack(fill="x", pady=(0, 7))
+
     actions = tk.Frame(box, bg=WHITE)
     actions.pack(side="right")
     action(actions, "✓   保存设置", app.save, 112, "green").pack(pady=(0, 9))
     action(actions, "预览弹窗", app.preview, 112).pack()
-    tk.Frame(box, bg=LINE, width=1).pack(side="right", fill="y", padx=14)
+    tk.Frame(box, bg=LINE, width=1).pack(side="right", fill="y", padx=16)
     fields = tk.Frame(box, bg=WHITE)
-    fields.pack(anchor="w")
-    for name, var, limit in [("扫描间隔（秒）", app.interval, 86400), ("查询天数", app.days, 365)]:
-        label(fields, name).pack(side="left")
-        ttk.Spinbox(fields, textvariable=var, from_=15 if var is app.interval else 1,
-                    to=limit, width=7, justify="center").pack(side="left", padx=(7, 20), ipady=4)
-    tk.Checkbutton(fields, text="提示音", variable=app.sound, bg=WHITE,
-                   activebackground=WHITE, fg=INK, cursor="hand2").pack(side="left")
+    fields.pack(fill="x")
+    browser, app.browser_box = setting_field(fields, app.browser)
+    interval, _ = setting_field(fields, app.interval, (15, 86400))
+    days, _ = setting_field(fields, app.days, (1, 365))
+    controls = [("登录浏览器", browser), ("扫描间隔（秒）", interval), ("查询天数", days)]
+    for col, (title, control) in enumerate(controls):
+        fields.columnconfigure(col * 2, weight=1, uniform="field")
+        if col:
+            fields.columnconfigure(col * 2 - 1, minsize=16)
+        label(fields, title, color=MUTED).grid(row=0, column=col * 2, sticky="w")
+        control.grid(row=1, column=col * 2, pady=(4, 0), sticky="nsew")
+
     row = tk.Frame(box, bg=WHITE)
-    row.pack(anchor="w", pady=(11, 0))
-    label(row, "弹窗位置").pack(side="left", padx=(0, 18))
+    row.pack(fill="x", pady=(10, 0))
+    label(row, "弹窗位置", color=MUTED).pack(side="left", padx=(0, 12))
     options = {}
     for name in corners:
-        btn = action(row, "", lambda c=name: app.corner.set(c), 83, height=35)
-        btn.pack(side="left", padx=(0, 7))
+        btn = action(row, "", lambda c=name: app.corner.set(c), 98, height=33)
+        btn.pack(side="left", expand=True)
         options[name] = btn
 
     def select(*_):
@@ -188,9 +236,11 @@ def dashboard(app, root, icon, corners):
            116, "nav").pack(side="bottom")
     navigate(0)
     root.update_idletasks()
-    width = max(852, root.winfo_reqwidth())
+    min_width = max(852, root.winfo_reqwidth())
+    # Leave space for the log scrollbar and longer batch counts at startup.
+    width = max(880, min_width)
     height = max(560, root.winfo_reqheight())
-    root.minsize(width, height - 60)
+    root.minsize(min_width, height - 60)
     root.geometry(f"{width}x{height}")
 
 
@@ -214,7 +264,7 @@ def notification(root, preview):
     w.overrideredirect(True)
     w.attributes("-topmost", True)
     w.configure(bg="#b7c8d9", padx=1, pady=1)
-    header = tk.Frame(w, bg=NAV, padx=15, pady=9)
+    header = tk.Frame(w, bg=NAV, padx=10, pady=2)
     header.pack(fill="x")
     bell = tk.Canvas(header, bg=NAV, width=24, height=24, highlightthickness=0)
     bell.pack(side="left", padx=(0, 8))
@@ -227,17 +277,18 @@ def notification(root, preview):
     tk.Button(header, text="×", command=w.destroy, font=(FONT, 13), bg=NAV, fg=WHITE,
               activebackground=NAV, activeforeground=WHITE, bd=0, padx=3, pady=0,
               cursor="hand2").pack(side="right")
-    body = tk.Frame(w, bg=WHITE, padx=14, pady=13)
+    body = tk.Frame(w, bg=WHITE, padx=9, pady=7)
     body.pack(fill="both", expand=True)
-    card, box = panel(body, "#fdf3f4", "#fdf3f4", 14, 10)
+    card, box = panel(body, "#fdf3f4", "#fdf3f4", 10, 5)
     card.pack(fill="both", expand=True)
     w.content = scroll_text(box, 5, box["bg"])
-    w.content.configure(width=46, spacing3=4)
+    w.content.configure(width=38, spacing2=2, spacing3=2, pady=2)
+    w.content.bind("<Map>", lambda e: fit_notice(e.widget))
     w.content.tag_configure("codes", lmargin2=69)
-    w.content.tag_configure("heading", font=(FONT, 11, "bold"), spacing3=7)
+    w.content.tag_configure("heading", font=(FONT, 11, "bold"), spacing3=5)
     w.content.tag_configure("warning", foreground="#d94754", font=(FONT, 11, "bold"))
     w.content.tag_configure("field", foreground=MUTED)
-    action(body, "知道了", w.destroy, 108, "green", 35).pack(side="right", pady=(11, 0))
+    action(body, "知道了", w.destroy, 86, "green", 29).pack(side="right", pady=(6, 0))
     if not MAC:
         w.bind("<Configure>", lambda e: round_window(w) if e.widget is w else None)
     if preview:
@@ -255,17 +306,19 @@ def append_notice(w, msg):
         if i:
             t.insert("insert", "\n\n")
         head, _, detail = block.partition("\n")
-        match = re.fullmatch(r"(\d+:\d+)\s+批次 (\S+) · 当前作废 (\d+) 条\s*(.*)", head)
+        match = re.fullmatch(r"(\d+:\d+)\s+批次 (\S+)(?:  序号 (\S+))? · 当前作废 (\d+) 条\s*(.*)", head)
         if not match:
             t.insert("insert", head, "heading")
             if detail:
                 t.insert("insert", "\n"+detail)
             continue
-        stamp, batch, count, note = match.groups()
+        stamp, batch, positions, count, note = match.groups()
         t.insert("insert", "●  ", "warning")
         t.insert("insert", "批次作废提醒    "+stamp, "heading")
         t.insert("insert", "\n批次号　　 ", "field")
         t.insert("insert", batch)
+        t.insert("insert", "    序号  ", "field")
+        t.insert("insert", positions or "—")
         t.insert("insert", "\n当前作废　 ", "field")
         t.insert("insert", count+" 条    "+note)
         detail = detail.strip()
@@ -279,8 +332,20 @@ def append_notice(w, msg):
                     t.insert("insert", codes.replace("、", "   "), "codes")
         elif detail:
             t.insert("insert", "\n"+detail)
-    t.configure(state="disabled", height=min(10, int(t.index("end-1c").split(".")[0])+1))
+    lines = int(t.index("end-1c").split(".")[0])
+    t.configure(state="disabled", height=min(10, lines))
     t.yview_moveto(0)
+
+    if t.winfo_ismapped():
+        fit_notice(t)
+
+
+def fit_notice(t):
+    # Tk can measure wrapped barcodes only after the window has a width.
+    if int(t["height"]) < 10:
+        lines = t.count("1.0", "end", "displaylines")
+        if lines:
+            t.configure(height=min(10, lines[0]))
 
 
 def round_window(w):

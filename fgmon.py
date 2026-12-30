@@ -41,6 +41,7 @@ DUMP_DIR = BASE_DIR / "dump"
 
 LIST_URL = "https://fangguo.com/factory/usual/batchManage"
 BATCH_API = "/fgapp/manufacture/factory/batch/pageList"
+BATCH_ROWS_API = "/fgapp/manufacture/factory/batch/detailList"
 DETAIL_API = "/fgapp/order/factory/trade/details/page"
 LOCK_PORT = 50573
 
@@ -138,8 +139,11 @@ async (args) => {
     'tenant-id': tenant,
   };
   try {
-    const resp = await fetch(args.url, {
-      signal: AbortSignal.timeout(25000), method: 'POST', headers, body: JSON.stringify(args.payload), credentials: 'include',
+    const get = args.method === 'GET';
+    const url = get ? args.url + '?' + new URLSearchParams(args.payload) : args.url;
+    const resp = await fetch(url, {
+      signal: AbortSignal.timeout(25000), method: args.method, headers,
+      body: get ? undefined : JSON.stringify(args.payload), credentials: 'include',
     });
     const text = await resp.text();
     let json = null;
@@ -152,10 +156,10 @@ async (args) => {
 """
 
 
-def api_call(page, url, payload):
+def api_call(page, url, payload, method="POST"):
     """返回 (状态, 数据)。状态：ok / login / error"""
     try:
-        result = page.evaluate(API_JS, {"url": url, "payload": payload})
+        result = page.evaluate(API_JS, {"url": url, "payload": payload, "method": method})
     except Exception as exc:
         return "error", {"msg": "页面调用失败：%s" % exc}
     if not isinstance(result, dict):
@@ -316,39 +320,57 @@ class Notifier(threading.Thread):
         root.mainloop()
 
 
+def attach_positions(page, alert):
+    # 方果展开表的序号是完整 detailList 的行号，含正常条码。
+    if not alert.get("orders"):
+        return
+    key = alert["batchNo"]
+    status, rows = api_call(page, BATCH_ROWS_API, {"batchNo": key}, method="GET")
+    if status != "ok" or not isinstance(rows, list):
+        log("批次 %s 无法获取条码序号" % key)
+        return
+    positions = {}
+    for number, row in enumerate(rows, 1):
+        if isinstance(row, dict):
+            code = str(row.get("barcode") or row.get("barCode") or "")
+            positions[code] = number if code not in positions else None
+    for order in alert["orders"]:
+        order["position"] = positions.get(order["barCode"])
+
+
 def format_alert_text(alert):
     stamp = alert.get("at") or datetime.now().strftime("%H:%M")
-    head = "%s  批次 %s · 当前作废 %d 条" % (stamp, alert.get("batchNo", ""), alert.get("voidCount", 0))
 
-    head += "  " + alert.get("note", "")
-    # 同一个订单可能有多个条码，按订单号合并显示
-    groups, index = [], {}
-    for order in alert.get("orders") or []:
+    # 按批次行号升序，未知行号放最后。只合并相邻的同一订单，避免打乱序号。
+    groups = []
+    orders = sorted(alert.get("orders") or [], key=lambda row: row.get("position") or float("inf"))
+    for order in orders:
         main = order.get("tid") or order.get("sysTid") or ""
         barcode = order.get("barCode") or ""
         if not (main or barcode):
             continue
-        if main and main in index:
-            group = index[main]
+        if main and groups and groups[-1]["main"] == main:
+            group = groups[-1]
         else:
-            group = {"main": main, "barcodes": []}
+            group = {"main": main, "barcodes": {}}
             groups.append(group)
-            if main:
-                index[main] = group
         if barcode and barcode not in group["barcodes"]:
-            group["barcodes"].append(barcode)
+            group["barcodes"][barcode] = str(order.get("position") or "—")
 
+    positions = [p for group in groups for p in group["barcodes"].values()]
+    head = "%s  批次 %s  序号 %s · 当前作废 %d 条  %s" % (
+        stamp, alert.get("batchNo", ""), "、".join(positions) or "—",
+        alert.get("voidCount", 0), alert.get("note", ""))
     labels = []
     for group in groups:
-        if group["main"] and group["barcodes"]:
-            labels.append("%s（条码 %s）" % (group["main"], "、".join(group["barcodes"])))
+        if group["barcodes"]:
+            labels.append("%s（条码 %s）" % (group["main"] or "—", "、".join(group["barcodes"])))
         else:
-            labels.append(group["main"] or "、".join(group["barcodes"]))
+            labels.append(group["main"])
 
     if not labels:
         return head + "\n    （没查到作废订单号，请到条码详情里按批次号查）"
-    more = ""
-    return head + "\n    订单 " + "、".join(labels) + more
+    return head + "\n    订单 " + "、".join(labels)
 
 
 # ---------------------------------------------------------------- 扫描主逻辑
@@ -445,6 +467,8 @@ def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False
 
     next_state = {k: dict(v) if isinstance(v, dict) else v for k,v in state.items()}
     alerts = reconcile(batches, next_state, int(cfg["max_detail_per_scan"]), baseline, fetch)
+    for alert in alerts:
+        attach_positions(page, alert)
     if next_state != state:
         write_json(STATE_FILE, next_state)
         state.update(next_state)
