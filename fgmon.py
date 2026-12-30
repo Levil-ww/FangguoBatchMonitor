@@ -26,7 +26,7 @@ import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 PROFILE_DIR = BASE_DIR / "edge-profile"
 CONFIG_FILE = BASE_DIR / "config.json"
 STATE_FILE = BASE_DIR / "state.json"
@@ -39,6 +39,7 @@ DETAIL_API = "/fgapp/order/factory/trade/details/page"
 LOCK_PORT = 50573
 
 DEFAULT_CONFIG = {
+    "corner": "右下",
     "interval_sec": 60,      # 扫描间隔（秒），最小 15
     "headless": True,        # 后台无窗口运行
     "sound": True,           # 弹窗时响提示音
@@ -85,6 +86,7 @@ def write_json(path, data):
         tmp.replace(path)
     except Exception as exc:
         log("写入 %s 失败：%s" % (Path(path).name, exc))
+        raise
 
 
 def load_config():
@@ -130,7 +132,7 @@ async (args) => {
   };
   try {
     const resp = await fetch(args.url, {
-      method: 'POST', headers, body: JSON.stringify(args.payload), credentials: 'include',
+      signal: AbortSignal.timeout(25000), method: 'POST', headers, body: JSON.stringify(args.payload), credentials: 'include',
     });
     const text = await resp.text();
     let json = null;
@@ -309,8 +311,9 @@ class Notifier(threading.Thread):
 
 def format_alert_text(alert):
     stamp = alert.get("at") or datetime.now().strftime("%H:%M")
-    head = "%s  批次 %s · 作废 %d 单" % (stamp, alert.get("batchNo", ""), alert.get("voidCount", 0))
+    head = "%s  批次 %s · 当前作废 %d 条" % (stamp, alert.get("batchNo", ""), alert.get("voidCount", 0))
 
+    head += "  " + alert.get("note", "")
     # 同一个订单可能有多个条码，按订单号合并显示
     groups, index = [], {}
     for order in alert.get("orders") or []:
@@ -331,23 +334,38 @@ def format_alert_text(alert):
     labels = []
     for group in groups:
         if group["main"] and group["barcodes"]:
-            labels.append("%s（条码 %s）" % (group["main"], "、".join(group["barcodes"][:3])))
+            labels.append("%s（条码 %s）" % (group["main"], "、".join(group["barcodes"])))
         else:
-            labels.append(group["main"] or "、".join(group["barcodes"][:3]))
+            labels.append(group["main"] or "、".join(group["barcodes"]))
 
     if not labels:
         return head + "\n    （没查到作废订单号，请到条码详情里按批次号查）"
-    more = " 等 %d 单" % len(labels) if len(labels) > 3 else ""
-    return head + "\n    订单 " + "、".join(labels[:3]) + more
+    more = ""
+    return head + "\n    订单 " + "、".join(labels) + more
 
 
 # ---------------------------------------------------------------- 扫描主逻辑
+
+def pages(page, url, payload):
+    rows = []
+    while True:
+        status, data = api_call(page, url, payload)
+        if status != "ok":
+            return status, data
+        part = data.get("list") or []
+        if part and rows and part[0] == rows[-len(part):][0]:
+            return "error", {"msg": "接口返回重复页"}
+        rows.extend(part)
+        if len(part) < payload["pageSize"]:
+            return "ok", dict(data, list=rows)
+        payload["pageNo"] += 1
+
 
 def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False):
     """扫一轮。返回 {'status': 'ok'|'login'|'error', ...}"""
     days = int(cfg.get("lookback_days", 2))
 
-    status, data = api_call(page, BATCH_API, batch_list_payload(days))
+    status, data = pages(page, BATCH_API, batch_list_payload(days))
     if status == "login":
         return {"status": "login"}
     if status == "error":
@@ -366,8 +384,8 @@ def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False
             log("导出失败：%s" % exc)
 
     if not rows:
-        log("接口返回 0 个批次，可能是时间范围或权限问题。")
-        return {"status": "error"}
+        log("接口返回 0 个批次，请检查时间范围和权限。")
+        return {"status": "empty", "alerts": 0}
 
     batches = []
     for row in rows:
@@ -407,57 +425,31 @@ def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False
                        order.get("factoryEncode") or ""))
         return {"status": "ok", "dry": True}
 
-    alerts = []
-    budget = int(cfg.get("max_detail_per_scan", 5))
+    from changes import reconcile
 
-    for batch in offenders:
-        batch_no = batch["batchNo"]
-        count = batch["voidCount"]
-        known = state.get(batch_no) or {}
-        known_count = known.get("count")
+    def fetch(key):
+        status, data = pages(page, DETAIL_API, detail_payload(key, days))
+        if status != "ok":
+            log("批次 %s 明细查询失败，稍后重试" % key)
+            return []
+        return extract_orders(data)
 
-        # 只按作废数量判断：数量没变就跳过，避免每轮都去查明细
-        if known_count == count:
-            continue
-
-        orders = []
-        if budget > 0:
-            budget -= 1
-            status, data = api_call(page, DETAIL_API, detail_payload(batch_no, days))
-            if status == "ok":
-                orders = extract_orders(data)
-                if len(orders) != count:
-                    log("注意：批次 %s 作废数量 %d 与查到的作废条码 %d 条不一致"
-                        % (batch_no, count, len(orders)))
-            else:
-                log("批次 %s 作废明细查询失败：%s" % (batch_no, data.get("msg")))
-
-        state[batch_no] = {
-            "count": count, "orders": [order_key(o) for o in orders],
-            "updated": datetime.now().isoformat(timespec="seconds"),
-        }
-
-        # 首次建立基线、或作废被撤销（数量变少）时，只更新状态不提醒
-        if baseline or count < (known_count or 0):
-            continue
-
-        alerts.append({
-            "batchNo": batch_no, "voidCount": count,
-            "orders": orders[:5], "at": datetime.now().strftime("%H:%M"),
-        })
-
-    write_json(STATE_FILE, state)
+    next_state = {k: dict(v) if isinstance(v, dict) else v for k,v in state.items()}
+    alerts = reconcile(batches, next_state, int(cfg["max_detail_per_scan"]), baseline, fetch)
+    if next_state != state:
+        write_json(STATE_FILE, next_state)
+        state.update(next_state)
     if baseline:
         log("已建立基线：%d 个批次，其中 %d 个已有作废。之后只提醒新增的作废。"
             % (len(batches), len(offenders)))
-        return {"status": "ok", "rows": len(batches), "offenders": len(offenders), "alerts": 0}
-    if alerts:
+    elif alerts:
         notifier.push(alerts)
         log("发现 %d 个批次有作废：%s" % (
             len(alerts), "、".join("%s(%d单)" % (a["batchNo"], a["voidCount"]) for a in alerts)))
     else:
         log("扫描完成：%d 个批次，%d 个有作废，无新增" % (len(batches), len(offenders)))
-    return {"status": "ok", "rows": len(batches), "offenders": len(offenders), "alerts": len(alerts)}
+    return {"status": "ok", "rows": len(batches), "offenders": len(offenders),
+            "alerts": len(alerts), "void_batches": offenders}
 
 
 def extract_orders(data):
@@ -526,7 +518,8 @@ def run_session(pw, cfg, state, notifier, visible):
             started = time.time()
             try:
                 result = scan_cycle(page, cfg, state, notifier, baseline=first_round)
-                first_round = False
+                if result["status"] == "ok":
+                    first_round = False
             except Exception as exc:
                 log("扫描出错：%s" % exc)
                 log(traceback.format_exc(limit=2))
