@@ -17,6 +17,8 @@
 import argparse
 import os
 import json
+import logging
+from contextlib import closing
 import queue
 import socket
 import sys
@@ -24,17 +26,19 @@ import threading
 import time
 import traceback
 import webbrowser
+from concurrent.futures import Future
+from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta
 from pathlib import Path
 
 BASE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+APP_DIR = BASE_DIR
+if sys.platform == "win32":
+    BASE_DIR = Path(os.environ["LOCALAPPDATA"]) / "FangguoBatchMonitor"
 if sys.platform == "darwin":
     BASE_DIR = Path.home() / "Library/Application Support/FangguoBatchMonitor"
     BASE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-APP_DIR = BASE_DIR
-if sys.platform == "win32":
-    BASE_DIR = Path(os.environ["LOCALAPPDATA"]) / "FangguoBatchMonitor"
 BROWSERS = {"auto": "自动", "msedge": "Edge", "chrome": "Chrome"}
 
 CONFIG_FILE = BASE_DIR / "config.json"
@@ -67,6 +71,13 @@ for _stream in (sys.stdout, sys.stderr):
 
 # ---------------------------------------------------------------- 基础工具
 
+_log_lock = threading.Lock()
+
+
+def retry_delay(failures):
+    return min(120, 20 * 2 ** min(3, max(0, failures - 1)))
+
+
 def log(message):
     line = "%s  %s" % (datetime.now().strftime("%H:%M:%S"), message)
     try:
@@ -74,8 +85,11 @@ def log(message):
     except Exception:
         pass
     try:
-        with LOG_FILE.open("a", encoding="utf-8") as fp:
-            fp.write("%s  %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), message))
+        with _log_lock:
+            with closing(RotatingFileHandler(LOG_FILE, maxBytes=5*1024*1024,
+                                             backupCount=3, encoding="utf-8")) as handler:
+                handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%Y-%m-%d %H:%M:%S"))
+                handler.emit(logging.LogRecord("monitor", logging.INFO, "", 0, message, (), None))
     except Exception:
         pass
 
@@ -172,6 +186,8 @@ def api_call(page, url, payload, method="POST"):
     if result.get("error"):
         return "error", {"msg": result["error"]}
 
+    if result.get("status") in (401, 403):
+        return "login", {"msg": "HTTP %s" % result["status"]}
     body = result.get("json")
     if not isinstance(body, dict):
         return "error", {"msg": "接口返回非 JSON：%s" % (result.get("raw") or "")}
@@ -232,7 +248,9 @@ class Notifier(threading.Thread):
 
     def push(self, alerts):
         if alerts:
-            self.q.put(alerts)
+            shown = Future()
+            self.q.put((alerts, shown))
+            shown.result(timeout=10)
 
     def run(self):
         try:
@@ -307,8 +325,13 @@ class Notifier(threading.Thread):
         def pump():
             try:
                 while True:
-                    alerts = self.q.get_nowait()
-                    render(alerts)
+                    alerts, shown = self.q.get_nowait()
+                    try:
+                        render(alerts)
+                    except Exception as exc:
+                        shown.set_exception(exc)
+                        continue
+                    shown.set_result(None)
                     if self.cfg.get("sound", True):
                         try:
                             import winsound
@@ -393,9 +416,32 @@ def pages(page, url, payload):
         payload["pageNo"] += 1
 
 
+def deliver_pending(state, notifier, alerts=None):
+    if alerts is None:
+        if getattr(notifier, "delivery_checked", False) is True:
+            return
+        alerts = [r["undelivered"] for r in state.values()
+                  if isinstance(r, dict) and "undelivered" in r]
+    if not alerts:
+        notifier.delivery_checked = True
+        return
+    notifier.delivery_checked = False
+    notifier.push(alerts)
+    saved = state.copy()
+    for alert in alerts:
+        key = alert["batchNo"]
+        saved[key] = saved[key].copy()
+        saved[key].pop("undelivered", None)
+    write_json(STATE_FILE, saved)
+    state.update(saved)
+    notifier.delivery_checked = True
+
+
 def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False):
     """扫一轮。返回 {'status': 'ok'|'login'|'error', ...}"""
     days = int(cfg.get("lookback_days", 2))
+    if not dry:
+        deliver_pending(state, notifier)
 
     status, data = pages(page, BATCH_API, batch_list_payload(days))
     if status == "login":
@@ -443,7 +489,9 @@ def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False
             log("  批次 %s  作废 %d 单  总数 %d  %s"
                 % (b["batchNo"], b["voidCount"], b["total"], b["auditPlan"]))
         for b in offenders:
-            status, data = api_call(page, DETAIL_API, detail_payload(b["batchNo"], days))
+            status, data = pages(page, DETAIL_API, detail_payload(b["batchNo"], days))
+            if status == "login":
+                return {"status": "login"}
             if status != "ok":
                 log("  批次 %s 作废明细查询失败：%s" % (b["batchNo"], data.get("msg")))
                 continue
@@ -459,30 +507,45 @@ def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False
                        order.get("factoryEncode") or ""))
         return {"status": "ok", "dry": True}
 
-    from changes import reconcile
+    from changes import reconcile, prune_history
+
+    login_required = False
 
     def fetch(key):
+        nonlocal login_required
+        if login_required:
+            return []
         status, data = pages(page, DETAIL_API, detail_payload(key, days))
+        login_required = status == "login"
         if status != "ok":
             log("批次 %s 明细查询失败，稍后重试" % key)
             return []
         return extract_orders(data)
 
-    next_state = {k: dict(v) if isinstance(v, dict) else v for k,v in state.items()}
+    next_state = state.copy()
+    now = datetime.now()
+    if getattr(notifier, "last_cleanup", None) != now.date():
+        prune_history(next_state, batches, days, now)
     alerts = reconcile(batches, next_state, int(cfg["max_detail_per_scan"]), baseline, fetch)
     for alert in alerts:
         attach_positions(page, alert)
+        alert["at"] = datetime.now().strftime("%H:%M")
+        next_state[alert["batchNo"]]["undelivered"] = alert
     if next_state != state:
         write_json(STATE_FILE, next_state)
+        state.clear()
         state.update(next_state)
+    notifier.last_cleanup = now.date()
     if baseline:
         log("已建立基线：" + summary)
     elif alerts:
-        notifier.push(alerts)
+        deliver_pending(state, notifier, alerts)
         log(summary + " · 本轮提醒：" + "、".join(
             "%s(当前%d条)" % (a["batchNo"], a["voidCount"]) for a in alerts))
     else:
         log("扫描完成：" + summary + " · 无新增")
+    if login_required:
+        return {"status": "login"}
     return {"status": "ok", "rows": len(batches), "offenders": len(offenders),
             "alerts": len(alerts), "void_batches": offenders, "summary": summary}
 
@@ -563,7 +626,8 @@ def launch(pw, headless, *, channel, attempts=4):
             last_error = exc
             first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
             log("浏览器启动失败（第 %d/%d 次）：%s" % (attempt + 1, attempts, first_line))
-            time.sleep(5)
+            if attempt + 1 < attempts:
+                time.sleep(5)
     raise last_error
 
 
@@ -580,6 +644,7 @@ def run_session(pw, cfg, state, notifier, visible):
         page = open_page(ctx)
         interval = max(15, int(cfg.get("interval_sec", 60)))
         first_round = not state
+        failures = 0
         if visible:
             log("已打开浏览器窗口，请在里面登录方果（登录成功后会自动切回后台）。")
         while True:
@@ -600,8 +665,10 @@ def run_session(pw, cfg, state, notifier, visible):
                     continue
                 return "need_login"
             if result.get("status") == "error":
-                time.sleep(20)
+                failures += 1
+                time.sleep(retry_delay(failures))
                 continue
+            failures = 0
             if visible:
                 log("登录状态正常，切回后台无窗口监控。")
                 return "ok"
@@ -631,18 +698,22 @@ def monitor(cfg):
 
     visible = False
     login_notified_at = 0.0
+    failures = 0
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
         while True:
             try:
+                deliver_pending(state, notifier)
                 outcome = run_session(pw, cfg, state, notifier, visible)
+                failures = 0
             except KeyboardInterrupt:
                 log("已停止监控。")
                 return 0
             except Exception as exc:
                 log("浏览器进程异常：%s" % exc)
-                time.sleep(20)
+                failures += 1
+                time.sleep(retry_delay(failures))
                 continue
 
             if outcome == "need_login":
@@ -719,6 +790,17 @@ def main():
     parser.add_argument("--reset", action="store_true", help="清空已提醒记录")
     args = parser.parse_args()
 
+    if sys.platform != "darwin" or args.login or args.once or args.dump or args.reset:
+        lock = acquire_lock()
+        if lock is None:
+            parser.error("请先退出正在运行的监控程序。")
+    if sys.platform == "win32":
+        import storage
+        def source():
+            if not storage.legacy(APP_DIR):
+                parser.error("请先打开桌面版完成首次数据初始化。")
+            return APP_DIR
+        storage.prepare(BASE_DIR, source)
     cfg = load_config()
     if args.visible:
         cfg["headless"] = False
@@ -726,7 +808,7 @@ def main():
         cfg["lookback_days"] = args.days
 
     if args.reset:
-        write_json(STATE_FILE, {})
+        write_json(STATE_FILE, {"_initialized": True})
         log("已清空提醒记录（下次扫描会全部重新提醒一次）。")
         if not (args.once or args.dump):
             return 0
@@ -754,14 +836,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-    if sys.platform != "darwin" or args.login or args.once or args.dump or args.reset:
-        lock = acquire_lock()
-        if lock is None:
-            parser.error("请先退出正在运行的监控程序。")
-    if sys.platform == "win32":
-        import storage
-        def source():
-            if not storage.legacy(APP_DIR):
-                parser.error("请先打开桌面版完成首次数据初始化。")
-            return APP_DIR
-        storage.prepare(BASE_DIR, source)

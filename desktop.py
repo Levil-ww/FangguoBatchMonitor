@@ -1,4 +1,5 @@
 import ctypes
+from concurrent.futures import Future
 from datetime import datetime, timedelta
 from ctypes.wintypes import RECT
 import queue
@@ -8,9 +9,9 @@ import tkinter as tk
 from tkinter import messagebox
 import monitor_ui as ui
 import startup
-import sys
 import storage
 import os
+import sys
 from pathlib import Path
 import fgmon as f
 
@@ -65,7 +66,9 @@ class ScanSession:
         self.next_slot = next_summary(now)
 
     def push(self, alerts):
-        self.events.put(("alert", "\n\n".join(map(f.format_alert_text, alerts))))
+        shown = Future()
+        self.events.put(("batch", ("\n\n".join(map(f.format_alert_text, alerts)), shown)))
+        shown.result(timeout=10)
 
     def scan(self, page, cfg, state, now):
         # Skip expired slots after sleep or a prolonged outage.
@@ -102,6 +105,7 @@ def worker(events, stop, cfg, visible):
     with sync_playwright() as pw:
         while not stop.is_set():
             try:
+                f.deliver_pending(state, session)
                 events.put(("status", f"等待 {name} 登录" if visible else f"正在通过 {name} 连接方果…"))
                 ctx = f.launch(pw, not visible and cfg.get("headless", True), channel=channel, attempts=1)
                 try:
@@ -140,12 +144,16 @@ def worker(events, stop, cfg, visible):
                     ctx.close()
             except Exception as exc:
                 failures += 1
-                msg = str(exc).splitlines()[0][:110] or type(exc).__name__
+                msg = (str(exc).strip() or type(exc).__name__).splitlines()[0][:110]
+                delay = f.retry_delay(failures)
+                remaining = (session.next_slot - datetime.now()).total_seconds()
+                if remaining > 0:
+                    delay = min(delay, max(1, int(remaining) + 1))
                 f.log(msg)
-                events.put(("status", msg + "，20 秒后重试"))
+                events.put(("status", msg + f"，{delay} 秒后重试"))
                 if failures == 3:
                     events.put(("alert","连续三次连接或扫描失败，请检查监控窗口。"))
-                stop.wait(20)
+                stop.wait(delay)
 
 
 class App:
@@ -251,14 +259,6 @@ class App:
         self.record("已保存设置，弹窗位置为"+new["corner"])
         return True
 
-    def preview(self):
-        self.show(f.format_alert_text(dict(batchNo="A001", voidCount=1, note="新增条码",
-                  orders=[dict(tid="DEMO-01", barCode="000001", position=7)])), True)
-
-    def show(self,msg,preview=False):
-        if preview or not self.popup or not self.popup.winfo_exists():
-            w = ui.notification(self.root, preview)
-
     def manage_data(self):
         win = tk.Toplevel(self.root)
         def clean(reset):
@@ -284,6 +284,14 @@ class App:
             if reset:
                 self.close()
         ui.data_dialog(win, ICON_PATH, f.BASE_DIR, storage.VERSION, lambda: os.startfile(f.BASE_DIR), clean)
+
+    def preview(self):
+        self.show(f.format_alert_text(dict(batchNo="A001", voidCount=1, note="新增条码",
+                  orders=[dict(tid="DEMO-01", barCode="000001", position=7)])), True)
+
+    def show(self,msg,preview=False):
+        if preview or not self.popup or not self.popup.winfo_exists():
+            w = ui.notification(self.root, preview)
 
             def anchor(event):
                 if event.widget is w:
@@ -327,7 +335,10 @@ class App:
         def run():
             try:
                 worker(self.events,self.stop,self.cfg,visible)
-            except Exception as e:
+            except (Exception, SystemExit) as e:
+                if isinstance(e, SystemExit):
+                    e = RuntimeError("监控组件加载失败，请从托盘退出程序，再重新打开当前版本。")
+                f.log(f"监控异常停止：{e}")
                 self.events.put(("alert",str(e)))
             finally:
                 self.events.put(("done","已停止"))
@@ -336,6 +347,16 @@ class App:
     def poll(self):
         while not self.events.empty():
             kind,msg=self.events.get()
+            if kind == "batch":
+                text, shown = msg
+                try:
+                    self.record(text, "alert")
+                    self.show(text)
+                except Exception as exc:
+                    shown.set_exception(exc)
+                else:
+                    shown.set_result(None)
+                continue
             if kind=="restore":
                 self.restore()
                 continue
@@ -367,27 +388,6 @@ class App:
             self.switch()
 
 
-def main(start=False, options=None, background=False):
-    if sys.platform == "win32":
-        ctypes.windll.user32.SetProcessDPIAware()
-    root=tk.Tk()
-    lock=f.acquire_lock()
-    if not lock:
-        root.withdraw()
-        if not background:
-            messagebox.showinfo("方果","已有监控程序运行或端口 50573 被占用。升级前请先从系统托盘或程序坞退出旧版，再打开新版。")
-        root.destroy()
-    else:
-        if sys.platform == "win32":
-            root.withdraw()
-        app=App(root)
-        if options:
-            app.days.set(options["lookback_days"])
-            app.cfg["headless"] = options["headless"]
-        if start:
-            app.start(False)
-        if background:
-            root.after(800, app.background)
 def choose_legacy(previous):
     from tkinter import filedialog
     candidates = [f.APP_DIR]
@@ -426,11 +426,19 @@ def prepare_windows():
             messagebox.showwarning("开机自启路径未更新", str(exc))
 
 
-        root.mainloop()
-
-
-if __name__ == "__main__":
-    main("--start" in sys.argv, background="--background" in sys.argv)
+def main(start=False, options=None, background=False):
+    if sys.platform == "win32":
+        ctypes.windll.user32.SetProcessDPIAware()
+    root=tk.Tk()
+    lock=f.acquire_lock()
+    if not lock:
+        root.withdraw()
+        if not background:
+            messagebox.showinfo("方果","已有监控程序运行或端口 50573 被占用。升级前请先从系统托盘或程序坞退出旧版，再打开新版。")
+        root.destroy()
+    else:
+        if sys.platform == "win32":
+            root.withdraw()
             try:
                 prepare_windows()
             except InterruptedError:
@@ -440,7 +448,20 @@ if __name__ == "__main__":
                 messagebox.showerror("数据初始化失败", f"{exc}\n未启动监控，原始数据已保留。")
                 root.destroy()
                 return
+        app=App(root)
         if sys.platform == "win32":
             ui.center_on_open(root)
             if not background:
                 root.deiconify()
+        if options:
+            app.days.set(options["lookback_days"])
+            app.cfg["headless"] = options["headless"]
+        if start:
+            app.start(False)
+        if background:
+            root.after(800, app.background)
+        root.mainloop()
+
+
+if __name__ == "__main__":
+    main("--start" in sys.argv, background="--background" in sys.argv)
