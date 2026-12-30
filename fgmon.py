@@ -2,14 +2,14 @@
 """
 方果 ERP 批次作废监控（本机版）
 
-后台定时打开 https://fangguo.com/factory/usual/batchManage，
-发现某个批次的作废数量变化时，在本机弹窗提醒：批次号 + 作废订单号（取不到就用条码）。
+后台定时调用方果 ERP 的批次接口，发现某个批次的作废数量变化时，
+在本机弹窗提醒：批次号 + 作废订单号（附带条码）。
 
 常用命令：
     python fgmon.py            后台常驻监控（默认每 60 秒扫一次）
     python fgmon.py --login    首次登录：弹出可见 Edge 窗口，手动登录后自动保存
     python fgmon.py --once     只扫一次，打印识别结果（核对用，不弹窗）
-    python fgmon.py --dump     扫一次并把页面结构导出到 dump/（识别不准时用）
+    python fgmon.py --dump     扫一次并把接口原始返回导出到 dump/
     python fgmon.py --visible  监控时也显示浏览器窗口（调试用）
     python fgmon.py --reset    清空已提醒记录
 """
@@ -23,7 +23,7 @@ import threading
 import time
 import traceback
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -34,18 +34,21 @@ LOG_FILE = BASE_DIR / "fgmon.log"
 DUMP_DIR = BASE_DIR / "dump"
 
 LIST_URL = "https://fangguo.com/factory/usual/batchManage"
+BATCH_API = "/fgapp/manufacture/factory/batch/pageList"
+DETAIL_API = "/fgapp/order/factory/trade/details/page"
 LOCK_PORT = 50573
 
 DEFAULT_CONFIG = {
-    "interval_sec": 60,          # 扫描间隔（秒），最小 15
-    "headless": True,            # 后台无窗口运行
-    "sound": True,               # 弹窗时响提示音
-    "max_detail_per_scan": 5,    # 每轮最多进几个批次明细，避免拖太久
+    "interval_sec": 60,      # 扫描间隔（秒），最小 15
+    "headless": True,        # 后台无窗口运行
+    "sound": True,           # 弹窗时响提示音
+    "lookback_days": 2,      # 往前看几天内的批次
+    "max_detail_per_scan": 5 # 每轮最多查几个批次的作废明细
 }
 
-for stream in (sys.stdout, sys.stderr):
+for _stream in (sys.stdout, sys.stderr):
     try:
-        stream.reconfigure(encoding="utf-8", errors="replace")
+        _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
 
@@ -106,345 +109,100 @@ def acquire_lock():
         return None
 
 
-# ---------------------------------------------------------------- 页面解析
-# 这段 JS 在页面里执行，返回 {list, detail, structures}。
-# 逻辑与已验证的浏览器扩展版本一致：先用表头文字定位列，定位不到再用"标红数字"兜底。
+# ---------------------------------------------------------------- 页面内调接口
 
-PARSE_JS = r"""
-() => {
-  const RE_BATCH = /批次\s*号|批次编号|批次編號/;
-  const RE_BATCH_EXCLUDE = /合并|合併|汇总|匯總|父级|父級/;
-  const RE_VOID = /作废|作廢|废单|廢單/;
-  const RE_STATUS = /状态|狀態/;
-  const RE_ORDER = /订单号|訂單號|订单编号|订单編號|单据编号|單據編號/;
-  const RE_BARCODE = /条码|條碼|条形码|條形碼|运单号|運單號|快递单号|快遞單號/;
-  const MAX_ROWS = 300;
-
-  const norm = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
-  const textOf = (el) => norm(el && (el.innerText || el.textContent));
-  const digitsOf = (v, min, max) => {
-    const m = norm(v).match(new RegExp('\\d{' + min + ',' + max + '}'));
-    return m ? m[0] : '';
+# 在页面里发请求，自动带上页面自身的登录 token 和租户，避免自己维护鉴权。
+API_JS = r"""
+async (args) => {
+  const unwrap = (raw) => {
+    if (!raw) return '';
+    let v = raw;
+    try { const obj = JSON.parse(raw); if (obj && typeof obj === 'object' && 'v' in obj) v = obj.v; } catch (e) {}
+    if (typeof v === 'string') { try { const again = JSON.parse(v); if (typeof again === 'string') v = again; } catch (e) {} }
+    return String(v == null ? '' : v).replace(/^"|"$/g, '');
   };
-
-  const isReddish = (el) => {
-    if (!el) return false;
-    const nodes = [el, el.firstElementChild]
-      .concat([...el.querySelectorAll('span,i,em,font')].slice(0, 3))
-      .filter(Boolean);
-    for (const node of nodes) {
-      let color = '';
-      try { color = getComputedStyle(node).color || ''; } catch (e) { continue; }
-      const parts = color.match(/\d+/g);
-      if (!parts || parts.length < 3) continue;
-      const r = Number(parts[0]), g = Number(parts[1]), b = Number(parts[2]);
-      if (r >= 150 && g <= 120 && b <= 120) return true;
-    }
-    return false;
+  const token = unwrap(localStorage.getItem('ACCESS_TOKEN') || localStorage.getItem('SHARED_SESSION_TOKEN'));
+  const tenant = unwrap(localStorage.getItem('LAST_LOGIN_TENANT'));
+  if (!token) return { login: true };
+  const headers = {
+    'Content-Type': 'application/json',
+    'authorization': 'Bearer ' + token,
+    'tenant-id': tenant,
   };
-
-  const collect = () => {
-    const list = [];
-
-    const elTable = document.querySelector('.el-table');
-    if (elTable) {
-      const headers = [...elTable.querySelectorAll('.el-table__header-wrapper thead th')]
-        .map((th) => textOf(th.querySelector('.cell') || th));
-      const rows = [...elTable.querySelectorAll('.el-table__body-wrapper tbody tr')]
-        .map((tr) => [...tr.querySelectorAll('td')])
-        .filter((cells) => cells.length >= 3);
-      if (rows.length) list.push({ name: 'el-table', headers, rows });
-    }
-
-    const antTable = document.querySelector('.ant-table');
-    if (antTable) {
-      const headers = [...antTable.querySelectorAll('.ant-table-thead th')].map(textOf);
-      const rows = [...antTable.querySelectorAll('.ant-table-tbody tr')]
-        .map((tr) => [...tr.querySelectorAll('td')])
-        .filter((cells) => cells.length >= 3);
-      if (rows.length) list.push({ name: 'ant-table', headers, rows });
-    }
-
-    const tables = [...document.querySelectorAll('table')]
-      .map((table) => ({
-        table,
-        rows: [...table.querySelectorAll('tbody tr')]
-          .map((tr) => [...tr.querySelectorAll('td')])
-          .filter((cells) => cells.length >= 3)
-      }))
-      .filter((item) => item.rows.length)
-      .sort((a, b) => b.rows.length - a.rows.length);
-
-    if (tables.length) {
-      const best = tables[0];
-      const headers = [...best.table.querySelectorAll('thead tr:last-child th')].map(textOf);
-      list.push({ name: 'table', headers, rows: best.rows });
-    }
-
-    return list;
-  };
-
-  const findColumn = (headers, include, exclude) => {
-    for (let i = 0; i < headers.length; i += 1) {
-      const header = norm(headers[i]);
-      if (!header) continue;
-      if (exclude && exclude.test(header)) continue;
-      if (include.test(header)) return i;
-    }
-    return -1;
-  };
-
-  const guessVoidColumn = (rows) => {
-    const width = rows.reduce((max, cells) => Math.max(max, cells.length), 0);
-    let bestIndex = -1, bestScore = 0;
-    for (let i = 0; i < width; i += 1) {
-      let score = 0;
-      for (const cells of rows) {
-        const cell = cells[i];
-        if (!cell) continue;
-        const value = textOf(cell);
-        if (/^\d{1,3}$/.test(value) && isReddish(cell)) score += 1;
-      }
-      if (score > bestScore) { bestScore = score; bestIndex = i; }
-    }
-    return bestScore >= 1 ? bestIndex : -1;
-  };
-
-  const guessBatchColumn = (rows) => {
-    const width = rows.reduce((max, cells) => Math.max(max, cells.length), 0);
-    let bestIndex = -1, bestScore = 0;
-    for (let i = 0; i < width; i += 1) {
-      const values = rows.map((cells) => digitsOf(textOf(cells[i]), 6, 16)).filter(Boolean);
-      const unique = new Set(values);
-      const score = unique.size >= Math.max(1, Math.floor(rows.length * 0.6)) ? values.length : 0;
-      if (score > bestScore) { bestScore = score; bestIndex = i; }
-    }
-    return bestIndex;
-  };
-
-  const absLink = (a) => {
-    const href = a.getAttribute('href') || '';
-    if (!href || /^javascript:/i.test(href)) return '';
-    try { return new URL(href, location.href).href; } catch (e) { return ''; }
-  };
-
-  const findLinkInRow = (cells) => {
-    const links = [];
-    for (const cell of cells) {
-      for (const a of cell.querySelectorAll('a[href]')) {
-        const href = absLink(a);
-        if (href) links.push({ href, text: textOf(a) });
-      }
-    }
-    const scored = links.filter((l) => /detail|batch|order|usual|id=/i.test(l.href));
-    const preferred = scored.find((l) => /详情|查看|明细|編輯|编辑/.test(l.text));
-    if (preferred) return preferred.href;
-    if (scored.length) return scored[0].href;
-    return links.length ? links[0].href : '';
-  };
-
-  const buildList = (structure) => {
-    const rows = structure.rows.slice(0, MAX_ROWS);
-    let batchIndex = findColumn(structure.headers, RE_BATCH, RE_BATCH_EXCLUDE);
-    let voidIndex = findColumn(structure.headers, RE_VOID, null);
-
-    if (batchIndex < 0) batchIndex = guessBatchColumn(rows);
-    if (voidIndex < 0) voidIndex = guessVoidColumn(rows);
-    if (batchIndex < 0) return null;
-
-    const items = [];
-    for (const cells of rows) {
-      const batchNo = digitsOf(textOf(cells[batchIndex]), 6, 16);
-      if (!batchNo) continue;
-
-      let voidCount = 0;
-      if (voidIndex >= 0 && cells[voidIndex]) {
-        const raw = textOf(cells[voidIndex]);
-        const m = raw.match(/\d{1,3}/);
-        if (m && !raw.includes('/')) voidCount = Number(m[0]);
-      }
-
-      items.push({ batchNo, voidCount, href: findLinkInRow(cells) });
-    }
-    if (!items.length) return null;
-
-    return {
-      ok: true,
-      strategy: structure.name,
-      headers: structure.headers,
-      batchColumn: batchIndex,
-      voidColumn: voidIndex,
-      items,
-      sample: rows.slice(0, 3).map((cells) => cells.map(textOf))
-    };
-  };
-
-  const buildDetail = (structure) => {
-    const rows = structure.rows.slice(0, MAX_ROWS);
-    if (!rows.length) return null;
-
-    const statusIndex = findColumn(structure.headers, RE_STATUS, null);
-    const orderIndex = findColumn(structure.headers, RE_ORDER, null);
-    const barcodeIndex = findColumn(structure.headers, RE_BARCODE, null);
-
-    const voids = [];
-    for (const cells of rows) {
-      const texts = cells.map(textOf);
-      const statusText = statusIndex >= 0 ? (texts[statusIndex] || '') : '';
-      const voided = statusIndex >= 0
-        ? /作废|作廢|废/.test(statusText)
-        : texts.some((t) => /^(作废|作廢)$/.test(t));
-      if (!voided) continue;
-
-      const plain = (v) => /^[A-Za-z0-9-]{8,32}$/.test(norm(v)) ? norm(v) : '';
-      let orderNo = orderIndex >= 0 ? (plain(texts[orderIndex]) || digitsOf(texts[orderIndex], 8, 24)) : '';
-      const barcode = barcodeIndex >= 0 ? (plain(texts[barcodeIndex]) || digitsOf(texts[barcodeIndex], 8, 24)) : '';
-      if (!orderNo) {
-        const candidates = texts.map((t) => digitsOf(t, 10, 24)).filter(Boolean)
-          .sort((a, b) => b.length - a.length);
-        orderNo = candidates[0] || '';
-      }
-      voids.push({ orderNo, barcode, row: texts.join(' | ').slice(0, 300) });
-    }
-
-    return {
-      ok: true,
-      strategy: structure.name,
-      headers: structure.headers,
-      statusIndex, orderIndex, barcodeIndex,
-      totalRows: rows.length,
-      voids
-    };
-  };
-
-  const structures = collect();
-  let list = null, detail = null;
-  for (const structure of structures) {
-    if (!list) list = buildList(structure);
-    if (!detail) detail = buildDetail(structure);
+  try {
+    const resp = await fetch(args.url, {
+      method: 'POST', headers, body: JSON.stringify(args.payload), credentials: 'include',
+    });
+    const text = await resp.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch (e) {}
+    return { status: resp.status, json, raw: json ? '' : text.slice(0, 200) };
+  } catch (e) {
+    return { error: String(e) };
   }
-
-  return {
-    ok: true,
-    url: location.href,
-    title: document.title,
-    structures: structures.map((s) => ({ name: s.name, headers: s.headers, rowCount: s.rows.length })),
-    list,
-    detail
-  };
-}
-"""
-
-# 没有 <a href> 时，退一步在行内点「详情 / 查看」，靠点击打开明细
-CLICK_DETAIL_JS = r"""
-(batchNo) => {
-  const rows = [...document.querySelectorAll('tr')];
-  const row = rows.find((tr) => (tr.innerText || '').includes(batchNo));
-  if (!row) return 'no-row';
-  const hit = [...row.querySelectorAll('a,button,span,i,div')]
-    .find((el) => el.children.length === 0 && /^(详情|查看|明细|批次明细)$/.test((el.innerText || '').trim()));
-  if (hit) { hit.click(); return 'clicked'; }
-  const anchor = row.querySelector('a[href]');
-  if (anchor) { anchor.click(); return 'clicked'; }
-  const cell = [...row.children].find((td) => (td.innerText || '').includes(batchNo));
-  if (cell) { cell.click(); return 'clicked-cell'; }
-  return 'no-target';
 }
 """
 
 
-def launch(pw, headless):
-    return pw.chromium.launch_persistent_context(
-        user_data_dir=str(PROFILE_DIR),
-        channel="msedge",
-        headless=headless,
-        args=[
-            "--disable-blink-features=AutomationControlled",
-            "--no-first-run",
-            "--no-default-browser-check",
-        ],
-        locale="zh-CN",
-        viewport={"width": 1440, "height": 900},
-    )
-
-
-def evaluate(page):
+def api_call(page, url, payload):
+    """返回 (状态, 数据)。状态：ok / login / error"""
     try:
-        data = page.evaluate(PARSE_JS)
-        return data if isinstance(data, dict) else {}
+        result = page.evaluate(API_JS, {"url": url, "payload": payload})
     except Exception as exc:
-        return {"error": str(exc)}
+        return "error", {"msg": "页面调用失败：%s" % exc}
+    if not isinstance(result, dict):
+        return "error", {"msg": "接口无返回"}
+    if result.get("login"):
+        return "login", {}
+    if result.get("error"):
+        return "error", {"msg": result["error"]}
+
+    body = result.get("json")
+    if not isinstance(body, dict):
+        return "error", {"msg": "接口返回非 JSON：%s" % (result.get("raw") or "")}
+    if body.get("code") != 0:
+        msg = str(body.get("msg") or "")
+        if body.get("code") in (401, 403) or "登录" in msg or "token" in msg.lower():
+            return "login", {"msg": msg}
+        return "error", {"msg": "接口报错 code=%s %s" % (body.get("code"), msg)}
+    return "ok", body.get("data") or {}
 
 
-def is_login_wall(data, page):
-    if data.get("list") and data["list"].get("items"):
-        return False
-    url = page.url or ""
-    if "redirect=" in url:
-        return True
-    if not (data.get("structures") or []):
-        return True
-    return False
+def day_range(days):
+    now = datetime.now()
+    start = datetime(now.year, now.month, now.day) - timedelta(days=max(1, int(days)) - 1)
+    end = datetime(now.year, now.month, now.day, 23, 59, 59)
+    return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
 
 
-def wait_list(page, attempts=10, delay=1.5):
-    data = {}
-    for _ in range(attempts):
-        data = evaluate(page)
-        if data.get("list") and data["list"].get("items"):
-            return data
-        page.wait_for_timeout(int(delay * 1000))
-    return data
+def batch_list_payload(days):
+    start_ms, end_ms = day_range(days)
+    return {
+        "startTime": start_ms, "endTime": end_ms,
+        "printLabelStatus": "", "imageExportStatus": "", "materialIdList": [],
+        "deliveryListStatus": "", "picStatus": "", "shellPrintStatus": "", "layoutStatus": "",
+        "waybillPrintStatus": "", "multipleFlag": "", "storeLocationNo": "", "category": "",
+        "remark": "", "packetStatus": "", "batchNosOrBarcodes": [],
+        "pageNo": 1, "pageSize": 500, "subFactoryIds": [],
+        "sortFiled": "batchNo", "sortType": "desc",
+    }
 
 
-def scan_detail_page(ctx, href):
-    page = None
-    try:
-        page = ctx.new_page()
-        page.goto(href, wait_until="domcontentloaded", timeout=45000)
-        for _ in range(6):
-            data = evaluate(page)
-            if data.get("detail") and data["detail"].get("totalRows"):
-                return data["detail"]
-            page.wait_for_timeout(1200)
-        return None
-    except Exception as exc:
-        log("打开批次明细失败：%s" % exc)
-        return None
-    finally:
-        if page is not None:
-            try:
-                page.close()
-            except Exception:
-                pass
-
-
-def scan_detail_by_click(ctx, page, batch_no):
-    existing = {id(pg) for pg in ctx.pages}
-    try:
-        action = page.evaluate(CLICK_DETAIL_JS, batch_no)
-    except Exception:
-        return None
-    if action in ("no-row", "no-target"):
-        return None
-    deadline = time.time() + 12
-    while time.time() < deadline:
-        newest = [pg for pg in ctx.pages if id(pg) not in existing]
-        target = newest[0] if newest else page
-        try:
-            data = evaluate(target)
-        except Exception:
-            data = {}
-        if data.get("detail") and data["detail"].get("totalRows"):
-            detail = data["detail"]
-            if newest:
-                try:
-                    target.close()
-                except Exception:
-                    pass
-            return detail
-        time.sleep(1.0)
-    return None
+def detail_payload(batch_no, days):
+    start_ms, end_ms = day_range(days)
+    return {
+        "timeType": 3, "startTime": start_ms, "endTime": end_ms, "timeRange": [],
+        "factoryEncode": "", "inquiryModeByEncode": 0, "barCodeStrs": "", "batchNo": batch_no,
+        "tidStrs": "", "deliveryOrderNo": "", "cpNumStrs": "", "platformList": [], "shopIds": [],
+        "picStatus": "", "selectBarcodeStatusList": [], "printExpressFlag": "", "cpCode": "",
+        "cpNumFlag": "", "merchantIds": [], "shellPrintStatus": "", "barCode": "", "tid": "",
+        "barCodeStatusList": [], "temuUrgencyType": "", "settlementType": "",
+        "temuIsCustomGoods": None, "sheInIsCustomGoods": None, "num": 0, "numEqualType": None,
+        "status": "cancel", "pageNo": 1, "sortField": "", "sortType": "", "pageSize": 100,
+        "materialIds": [], "deptIdList": [], "picCheckStatusList": [], "nodeStatusList": [],
+        "performanceNodeDoneStatusList": [], "cpCodeList": [], "tkUrgencyType": "",
+        "unfinishedProcessName": "", "warehouseIds": [], "picTechnologyList": [], "searchCount": False,
+    }
 
 
 # ---------------------------------------------------------------- 弹窗
@@ -517,11 +275,10 @@ class Notifier(threading.Thread):
             text.configure(state="normal")
             for item in alerts:
                 if item.get("kind") == "login":
-                    text.insert("end", "%s  登录已失效，请在浏览器窗口里重新登录方果。\n"
+                    text.insert("end", "%s  登录已失效，请在浏览器窗口里重新登录方果。\n\n"
                                 % datetime.now().strftime("%H:%M"))
                 else:
-                    text.insert("end", format_alert_text(item))
-                text.insert("end", "\n")
+                    text.insert("end", format_alert_text(item) + "\n\n")
             text.configure(state="disabled")
             text.see("end")
             state["win"].deiconify()
@@ -531,6 +288,7 @@ class Notifier(threading.Thread):
                 state["win"].bell()
             except Exception:
                 pass
+
         def pump():
             try:
                 while True:
@@ -553,159 +311,207 @@ class Notifier(threading.Thread):
 def format_alert_text(alert):
     stamp = alert.get("at") or datetime.now().strftime("%H:%M")
     head = "%s  批次 %s · 作废 %d 单" % (stamp, alert.get("batchNo", ""), alert.get("voidCount", 0))
-    orders = []
-    for item in alert.get("orders") or []:
-        label = item.get("orderNo") or item.get("barcode") or ""
-        if not label:
+
+    # 同一个订单可能有多个条码，按订单号合并显示
+    groups, index = [], {}
+    for order in alert.get("orders") or []:
+        main = order.get("tid") or order.get("sysTid") or ""
+        barcode = order.get("barCode") or ""
+        if not (main or barcode):
             continue
-        if item.get("barcode") and item.get("orderNo"):
-            label = "%s（条码 %s）" % (item["orderNo"], item["barcode"])
-        orders.append(label)
-    if orders:
-        return head + "\n    订单 " + "、".join(orders[:5]) + ("…" if len(orders) > 5 else "")
-    return head + "\n    （没取到订单号，请到批次明细里看）"
+        if main and main in index:
+            group = index[main]
+        else:
+            group = {"main": main, "barcodes": []}
+            groups.append(group)
+            if main:
+                index[main] = group
+        if barcode and barcode not in group["barcodes"]:
+            group["barcodes"].append(barcode)
+
+    labels = []
+    for group in groups:
+        if group["main"] and group["barcodes"]:
+            labels.append("%s（条码 %s）" % (group["main"], "、".join(group["barcodes"][:3])))
+        else:
+            labels.append(group["main"] or "、".join(group["barcodes"][:3]))
+
+    if not labels:
+        return head + "\n    （没查到作废订单号，请到条码详情里按批次号查）"
+    more = " 等 %d 单" % len(labels) if len(labels) > 3 else ""
+    return head + "\n    订单 " + "、".join(labels[:3]) + more
 
 
 # ---------------------------------------------------------------- 扫描主逻辑
 
-def scan_cycle(ctx, page, cfg, state, notifier, dry=False, dump=False):
+def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False):
     """扫一轮。返回 {'status': 'ok'|'login'|'error', ...}"""
-    page.goto(LIST_URL, wait_until="domcontentloaded", timeout=60000)
-    data = wait_list(page)
+    days = int(cfg.get("lookback_days", 2))
 
+    status, data = api_call(page, BATCH_API, batch_list_payload(days))
+    if status == "login":
+        return {"status": "login"}
+    if status == "error":
+        log("查批次列表失败：%s" % data.get("msg"))
+        return {"status": "error"}
+
+    rows = data.get("list") or []
     if dump:
         DUMP_DIR.mkdir(exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         try:
-            (DUMP_DIR / ("list-%s.html" % stamp)).write_text(page.content(), encoding="utf-8")
-            (DUMP_DIR / ("parse-%s.json" % stamp)).write_text(
+            (DUMP_DIR / ("batch-%s.json" % stamp)).write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            log("已导出页面结构到 dump/")
+            log("已导出批次接口返回：dump/batch-%s.json（%d 条）" % (stamp, len(rows)))
         except Exception as exc:
             log("导出失败：%s" % exc)
 
-    if is_login_wall(data, page):
-        return {"status": "login"}
+    if not rows:
+        log("接口返回 0 个批次，可能是时间范围或权限问题。")
+        return {"status": "error"}
 
-    items = data["list"]["items"]
-    meta = {
-        "strategy": data["list"].get("strategy"),
-        "headers": data["list"].get("headers"),
-        "batchColumn": data["list"].get("batchColumn"),
-        "voidColumn": data["list"].get("voidColumn"),
-    }
-
-    # 同一批次在固定列里可能出现两次，取作废数最大的那条
-    merged = {}
-    for item in items:
-        key = item.get("batchNo")
-        if not key:
+    batches = []
+    for row in rows:
+        batch_no = str(row.get("batchNo") or "").strip()
+        if not batch_no:
             continue
-        old = merged.get(key)
-        if old is None or item.get("voidCount", 0) > old.get("voidCount", 0):
-            if old and not item.get("href"):
-                item["href"] = old.get("href", "")
-            merged[key] = item
-        elif not old.get("href") and item.get("href"):
-            old["href"] = item["href"]
-    rows = list(merged.values())
+        batches.append({
+            "batchNo": batch_no,
+            "voidCount": int(row.get("cancelTotal") or 0),
+            "total": int(row.get("total") or 0),
+            "auditPlan": row.get("auditPlanName") or "",
+            "dateTime": row.get("dateTime") or "",
+        })
+
+    offenders = [b for b in batches if b["voidCount"] > 0]
 
     if dry:
-        log("共识别 %d 个批次（策略 %s，批次列 %s，作废列 %s）"
-            % (len(rows), meta["strategy"], meta["batchColumn"], meta["voidColumn"]))
-        log("表头：%s" % " | ".join(str(h) for h in (meta["headers"] or [])))
-        for row in rows:
-            mark = "  <<< 作废 %d" % row["voidCount"] if row.get("voidCount", 0) > 0 else ""
-            log("  批次 %s  作废 %s%s%s" % (
-                row["batchNo"], row.get("voidCount", 0), "  链接" if row.get("href") else "", mark))
-        for row in rows:
-            if row.get("voidCount", 0) <= 0:
+        log("接口返回 %d 个批次（近 %d 天），其中 %d 个有作废"
+            % (len(batches), days, len(offenders)))
+        for b in offenders:
+            log("  批次 %s  作废 %d 单  总数 %d  %s"
+                % (b["batchNo"], b["voidCount"], b["total"], b["auditPlan"]))
+        for b in offenders:
+            status, data = api_call(page, DETAIL_API, detail_payload(b["batchNo"], days))
+            if status != "ok":
+                log("  批次 %s 作废明细查询失败：%s" % (b["batchNo"], data.get("msg")))
                 continue
-            detail = scan_detail_page(ctx, row["href"]) if row.get("href") else None
-            if detail is None:
-                log("  批次 %s 明细没取到（无链接或解析不到状态列）" % row["batchNo"])
-                continue
-            log("  批次 %s 明细共 %d 行，作废 %d 行，表头：%s" % (
-                row["batchNo"], detail["totalRows"], len(detail["voids"]),
-                " | ".join(str(h) for h in (detail.get("headers") or []))))
-            for item in detail["voids"][:10]:
-                log("      作废行：订单 %s  条码 %s" % (item.get("orderNo") or "-", item.get("barcode") or "-"))
+            orders = extract_orders(data)
+            log("  批次 %s 查到作废订单 %d 条：" % (b["batchNo"], len(orders)))
+            for order in orders[:10]:
+                log("      订单 %s  条码 %s  %s"
+                    % (order.get("tid") or order.get("sysTid") or "-",
+                       order.get("barCode") or "-",
+                       order.get("factoryEncode") or ""))
         return {"status": "ok", "dry": True}
 
-    offenders = [row for row in rows if row.get("voidCount", 0) > 0]
     alerts = []
     budget = int(cfg.get("max_detail_per_scan", 5))
 
-    for row in offenders:
-        batch_no = row["batchNo"]
-        count = row.get("voidCount", 0)
+    for batch in offenders:
+        batch_no = batch["batchNo"]
+        count = batch["voidCount"]
         known = state.get(batch_no) or {}
-        if known.get("count") == count and known.get("resolved"):
+        known_count = known.get("count")
+
+        # 只按作废数量判断：数量没变就跳过，避免每轮都去查明细
+        if known_count == count:
             continue
 
-        detail = None
-        if row.get("href") and budget > 0:
-            budget -= 1
-            detail = scan_detail_page(ctx, row["href"])
-        elif not row.get("href") and budget > 0:
-            budget -= 1
-            detail = scan_detail_by_click(ctx, page, batch_no)
-
         orders = []
-        if detail:
-            for item in detail.get("voids") or []:
-                key = item.get("orderNo") or item.get("barcode")
-                if key:
-                    orders.append({"orderNo": item.get("orderNo"), "barcode": item.get("barcode")})
+        if budget > 0:
+            budget -= 1
+            status, data = api_call(page, DETAIL_API, detail_payload(batch_no, days))
+            if status == "ok":
+                orders = extract_orders(data)
+            else:
+                log("批次 %s 作废明细查询失败：%s" % (batch_no, data.get("msg")))
 
-        keys = [o.get("orderNo") or o.get("barcode") for o in orders]
-        old_orders = known.get("orders") or []
-        new_orders = [o for o in orders if (o.get("orderNo") or o.get("barcode")) not in old_orders]
+        state[batch_no] = {
+            "count": count, "orders": [order_key(o) for o in orders],
+            "updated": datetime.now().isoformat(timespec="seconds"),
+        }
 
-        if keys:
-            if not new_orders and known.get("count") == count:
-                continue
-            alerts.append({
-                "batchNo": batch_no, "voidCount": count,
-                "orders": new_orders[:5], "at": datetime.now().strftime("%H:%M"),
-            })
-            state[batch_no] = {
-                "count": count, "orders": keys, "resolved": True,
-                "updated": datetime.now().isoformat(timespec="seconds"),
-            }
-        else:
-            if known.get("count") == count:
-                continue
-            alerts.append({
-                "batchNo": batch_no, "voidCount": count, "orders": [],
-                "at": datetime.now().strftime("%H:%M"),
-            })
-            state[batch_no] = {
-                "count": count, "orders": [], "resolved": False,
-                "updated": datetime.now().isoformat(timespec="seconds"),
-            }
+        # 首次建立基线、或作废被撤销（数量变少）时，只更新状态不提醒
+        if baseline or count < (known_count or 0):
+            continue
+
+        alerts.append({
+            "batchNo": batch_no, "voidCount": count,
+            "orders": orders[:5], "at": datetime.now().strftime("%H:%M"),
+        })
 
     write_json(STATE_FILE, state)
+    if baseline:
+        log("已建立基线：%d 个批次，其中 %d 个已有作废。之后只提醒新增的作废。"
+            % (len(batches), len(offenders)))
+        return {"status": "ok", "rows": len(batches), "offenders": len(offenders), "alerts": 0}
     if alerts:
         notifier.push(alerts)
         log("发现 %d 个批次有作废：%s" % (
             len(alerts), "、".join("%s(%d单)" % (a["batchNo"], a["voidCount"]) for a in alerts)))
     else:
-        log("扫描完成：%d 个批次，%d 个有作废，无新增" % (len(rows), len(offenders)))
-    return {"status": "ok", "rows": len(rows), "offenders": len(offenders), "alerts": len(alerts)}
+        log("扫描完成：%d 个批次，%d 个有作废，无新增" % (len(batches), len(offenders)))
+    return {"status": "ok", "rows": len(batches), "offenders": len(offenders), "alerts": len(alerts)}
+
+
+def extract_orders(data):
+    orders = []
+    for row in data.get("list") or []:
+        tid = str(row.get("tid") or "")
+        sys_tid = str(row.get("sysTid") or "")
+        barcode = str(row.get("barCode") or "")
+        if not (tid or sys_tid or barcode):
+            continue
+        orders.append({
+            "tid": tid, "sysTid": sys_tid, "barCode": barcode,
+            "factoryEncode": row.get("factoryEncode") or "",
+            "storeName": row.get("storeName") or "",
+        })
+    return orders
+
+
+def order_key(order):
+    return order.get("tid") or order.get("sysTid") or order.get("barCode") or ""
+
+
+# ---------------------------------------------------------------- 运行控制
+
+def launch(pw, headless):
+    return pw.chromium.launch_persistent_context(
+        user_data_dir=str(PROFILE_DIR),
+        channel="msedge",
+        headless=headless,
+        args=[
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ],
+        locale="zh-CN",
+        viewport={"width": 1440, "height": 900},
+    )
+
+
+def open_page(ctx):
+    page = ctx.new_page()
+    page.goto(LIST_URL, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(2500)
+    return page
 
 
 def run_session(pw, cfg, state, notifier, visible):
     ctx = launch(pw, headless=(cfg.get("headless", True) and not visible))
     try:
-        page = ctx.new_page()
+        page = open_page(ctx)
         interval = max(15, int(cfg.get("interval_sec", 60)))
+        first_round = not state
         if visible:
-            log("已打开浏览器窗口，请在窗口里登录方果（登录成功后会自动切回后台）。")
+            log("已打开浏览器窗口，请在里面登录方果（登录成功后会自动切回后台）。")
         while True:
             started = time.time()
             try:
-                result = scan_cycle(ctx, page, cfg, state, notifier)
+                result = scan_cycle(page, cfg, state, notifier, baseline=first_round)
+                first_round = False
             except Exception as exc:
                 log("扫描出错：%s" % exc)
                 log(traceback.format_exc(limit=2))
@@ -718,7 +524,7 @@ def run_session(pw, cfg, state, notifier, visible):
                     continue
                 return "need_login"
             if result.get("status") == "error":
-                time.sleep(15)
+                time.sleep(20)
                 continue
             if visible:
                 log("登录状态正常，切回后台无窗口监控。")
@@ -744,8 +550,9 @@ def monitor(cfg):
     state = read_json(STATE_FILE, {})
     notifier = Notifier(cfg)
     notifier.start()
-    log("监控启动：每 %d 秒扫描一次，%s" % (
-        max(15, int(cfg.get("interval_sec", 60))), "后台无窗口" if cfg.get("headless") else "显示窗口"))
+    log("监控启动：每 %d 秒扫一次近 %d 天的批次，%s" % (
+        max(15, int(cfg.get("interval_sec", 60))), int(cfg.get("lookback_days", 2)),
+        "后台无窗口" if cfg.get("headless") else "显示窗口"))
 
     visible = False
     login_notified_at = 0.0
@@ -785,8 +592,8 @@ def run_once(cfg, dump=False):
     with sync_playwright() as pw:
         ctx = launch(pw, headless=cfg.get("headless", True))
         try:
-            page = ctx.new_page()
-            result = scan_cycle(ctx, page, cfg, state, _Silent(), dry=True, dump=dump)
+            page = open_page(ctx)
+            result = scan_cycle(page, cfg, state, _Silent(), dry=True, dump=dump)
         finally:
             try:
                 ctx.close()
@@ -794,8 +601,11 @@ def run_once(cfg, dump=False):
                 pass
 
     if result.get("status") == "login":
-        log("页面跳到了登录页：请先运行「1-首次登录.bat」登录一次。")
+        log("页面没有登录状态：请先运行「1-首次登录.bat」登录一次。")
         return 1
+    if result.get("status") == "error":
+        log("这次没取到数据，看上面日志里的原因。")
+        return 2
     return 0
 
 
@@ -809,13 +619,13 @@ def do_login(cfg):
             page.goto(LIST_URL, wait_until="domcontentloaded", timeout=60000)
             deadline = time.time() + 900
             while time.time() < deadline:
-                data = evaluate(page)
-                if data.get("list") and data["list"].get("items"):
-                    log("登录成功，登录状态已保存到 edge-profile，可以关掉浏览器了。")
-                    page.wait_for_timeout(2500)
+                status, _data = api_call(page, BATCH_API, batch_list_payload(1))
+                if status == "ok":
+                    log("登录成功，登录状态已保存到 edge-profile。")
+                    page.wait_for_timeout(2000)
                     return 0
-                page.wait_for_timeout(2000)
-            log("等了 15 分钟还没检测到登录成功的批次列表，请重新运行本脚本。")
+                page.wait_for_timeout(2500)
+            log("等了 15 分钟还没检测到登录成功，请重新运行本脚本。")
             return 1
         finally:
             try:
@@ -828,7 +638,7 @@ def main():
     parser = argparse.ArgumentParser(description="方果ERP 批次作废监控（本机版）")
     parser.add_argument("--login", action="store_true", help="首次登录 / 重新登录")
     parser.add_argument("--once", action="store_true", help="只扫描一次并打印结果（核对用）")
-    parser.add_argument("--dump", action="store_true", help="扫描一次并导出页面结构")
+    parser.add_argument("--dump", action="store_true", help="扫描一次并导出接口原始返回")
     parser.add_argument("--visible", action="store_true", help="监控时显示浏览器窗口")
     parser.add_argument("--reset", action="store_true", help="清空已提醒记录")
     args = parser.parse_args()
