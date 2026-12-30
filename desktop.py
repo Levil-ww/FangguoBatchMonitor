@@ -9,6 +9,8 @@ from tkinter import messagebox
 import monitor_ui as ui
 import startup
 import sys
+import storage
+import os
 from pathlib import Path
 import fgmon as f
 
@@ -257,6 +259,32 @@ class App:
         if preview or not self.popup or not self.popup.winfo_exists():
             w = ui.notification(self.root, preview)
 
+    def manage_data(self):
+        win = tk.Toplevel(self.root)
+        def clean(reset):
+            if self.busy or self.closing:
+                messagebox.showinfo("请先停止监控", "停止监控并等待浏览器关闭后再操作。", parent=win)
+                return
+            title = "恢复出厂设置" if reset else "清除缓存"
+            text = ("将删除当前用户的监控设置、登录资料、提醒记录、日志和诊断导出，关闭开机自启并退出程序。"
+                    "旧目录副本不受影响。下次需重新登录，操作无法撤销。确定继续？"
+                    if reset else "仅删除监控专用浏览器的缓存，保留登录资料、设置和提醒记录。确定继续？")
+            if not messagebox.askyesno(title, text, parent=win, default="no"):
+                return
+            try:
+                if reset:
+                    startup.configure(False)
+                    self.autostart.set(False)
+                storage.clean(f.BASE_DIR, reset)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror(title, f"操作未全部完成，请关闭相关浏览器并重试。\n{exc}", parent=win)
+                return
+            self.record(title + "完成")
+            win.destroy()
+            if reset:
+                self.close()
+        ui.data_dialog(win, ICON_PATH, f.BASE_DIR, storage.VERSION, lambda: os.startfile(f.BASE_DIR), clean)
+
             def anchor(event):
                 if event.widget is w:
                     x, y = position(w.corner, event.width, event.height)
@@ -347,10 +375,10 @@ def main(start=False, options=None, background=False):
     if not lock:
         root.withdraw()
         if not background:
-            messagebox.showinfo("方果","已有监控程序运行，请从程序坞或系统托盘恢复窗口。")
+            messagebox.showinfo("方果","已有监控程序运行或端口 50573 被占用。升级前请先从系统托盘或程序坞退出旧版，再打开新版。")
         root.destroy()
     else:
-        if background and sys.platform == "win32":
+        if sys.platform == "win32":
             root.withdraw()
         app=App(root)
         if options:
@@ -360,8 +388,59 @@ def main(start=False, options=None, background=False):
             app.start(False)
         if background:
             root.after(800, app.background)
+def choose_legacy(previous):
+    from tkinter import filedialog
+    candidates = [f.APP_DIR]
+    if previous:
+        candidates.append(previous.parent)
+    try:
+        from win32com.client.dynamic import Dispatch
+        shell = Dispatch("WScript.Shell")
+        link = Path(shell.SpecialFolders("Desktop")) / "方果批次监控.lnk"
+        if link.is_file():
+            target = Path(shell.CreateShortcut(str(link)).TargetPath)
+            if target.is_absolute():
+                candidates.append(target.parent)
+    except Exception:
+        pass  # Folder selection is also available without Windows Script Host.
+    for folder in candidates:
+        if storage.legacy(folder):
+            return folder
+    answer = messagebox.askyesnocancel("首次使用", "是否从旧版导入登录资料、设置和提醒记录？\n\n"
+                                      "选“是”选择旧程序所在文件夹。\n选“否”按新用户初始化。")
+    if answer is False:
+        return None
+    folder = answer and filedialog.askdirectory(title="选择旧版方果批次监控所在目录", mustexist=True)
+    if not folder:
+        raise InterruptedError
+    return Path(folder)
+
+
+def prepare_windows():
+    previous = startup.windows_target() if getattr(sys, "frozen", False) else None
+    storage.prepare(f.BASE_DIR, lambda: choose_legacy(previous))
+    if previous and previous != Path(sys.executable):
+        try:
+            startup.configure(True)
+        except OSError as exc:
+            messagebox.showwarning("开机自启路径未更新", str(exc))
+
+
         root.mainloop()
 
 
 if __name__ == "__main__":
     main("--start" in sys.argv, background="--background" in sys.argv)
+            try:
+                prepare_windows()
+            except InterruptedError:
+                root.destroy()
+                return
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("数据初始化失败", f"{exc}\n未启动监控，原始数据已保留。")
+                root.destroy()
+                return
+        if sys.platform == "win32":
+            ui.center_on_open(root)
+            if not background:
+                root.deiconify()

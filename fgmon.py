@@ -32,6 +32,9 @@ if sys.platform == "darwin":
     BASE_DIR = Path.home() / "Library/Application Support/FangguoBatchMonitor"
     BASE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
+APP_DIR = BASE_DIR
+if sys.platform == "win32":
+    BASE_DIR = Path(os.environ["LOCALAPPDATA"]) / "FangguoBatchMonitor"
 BROWSERS = {"auto": "自动", "msedge": "Edge", "chrome": "Chrome"}
 
 CONFIG_FILE = BASE_DIR / "config.json"
@@ -79,7 +82,7 @@ def log(message):
 
 def read_json(path, default):
     try:
-        with Path(path).open("r", encoding="utf-8") as fp:
+        with Path(path).open("r", encoding="utf-8-sig") as fp:
             data = json.load(fp)
         return data if isinstance(data, type(default)) else default
     except Exception:
@@ -615,11 +618,6 @@ def monitor(cfg):
         # Cocoa requires Tk on the main thread.
         import desktop
         return desktop.main(start=True, options=cfg)
-    lock = acquire_lock()
-    if lock is None:
-        log("已经有一个监控进程在运行了，本次不再启动。")
-        return 0
-
     if not has_profile(cfg["browser"]):
         log("还没登录过。请先在桌面版点击「登录方果」完成登录，再启动监控。")
         return 1
@@ -756,3 +754,14 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+    if sys.platform != "darwin" or args.login or args.once or args.dump or args.reset:
+        lock = acquire_lock()
+        if lock is None:
+            parser.error("请先退出正在运行的监控程序。")
+    if sys.platform == "win32":
+        import storage
+        def source():
+            if not storage.legacy(APP_DIR):
+                parser.error("请先打开桌面版完成首次数据初始化。")
+            return APP_DIR
+        storage.prepare(BASE_DIR, source)

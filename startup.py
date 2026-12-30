@@ -57,3 +57,17 @@ def configure(active):
                 winreg.DeleteValue(key, NAME)
             except FileNotFoundError:
                 pass
+
+def windows_target():
+    """Return the previous packaged startup target, never an arbitrary command."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, NAME)
+    except FileNotFoundError:
+        return None
+    if isinstance(value, str) and value.endswith(" --start --background"):
+        target = Path(value.removesuffix(" --start --background").strip('"'))
+        if target.is_absolute() and target.suffix.lower() == ".exe" and '"' not in str(target):
+            return target
+    return None
