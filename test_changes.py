@@ -3,6 +3,46 @@ from changes import reconcile
 
 
 class Changes(unittest.TestCase):
+    def test_scan_counts_barcodes_and_batches_separately(self):
+        import fgmon as f
+        from unittest.mock import Mock, patch
+        counts = {1:1, 6:1, 7:1, 11:1, 13:6, 15:2, 18:1, 24:1, 26:2, 29:1, 31:1, 32:2, 34:2}
+        state = {}
+        for n, total in [(2, 22), (5, 25), (5, 25)]:
+            counts[32] = n
+            rows = [dict(batchNo=f"261230{i:02}", cancelTotal=counts.get(i, 0))
+                    for i in range(1, 36)]
+            with patch.object(f, "pages", return_value=("ok", {"list": rows})), \
+                 patch.object(f, "write_json"), patch.object(f, "log"):
+                result = f.scan_cycle(None, dict(f.DEFAULT_CONFIG, max_detail_per_scan=0),
+                                      state, Mock(), baseline=not state)
+            self.assertEqual(result["summary"], f"作废 {total} 条 · 涉及 13 个批次 · 共扫描 35 个批次")
+
+    def test_tray_hide_restore_and_exit(self):
+        import desktop as d
+        from unittest.mock import Mock
+        app = d.App.__new__(d.App)
+        app.root = Mock()
+        app.tray = Mock(visible=True)
+        app.busy, app.closing = True, False
+        app.stop = d.threading.Event()
+        app.events = d.queue.Queue()
+        app.toggle, app.status = Mock(), Mock()
+        app.hide()
+        app.root.withdraw.assert_called_once()
+        self.assertFalse(app.stop.is_set())
+        app.events.put(("restore", ""))
+        app.poll()
+        app.root.deiconify.assert_called_once()
+        app.events.put(("exit", ""))
+        app.poll()
+        self.assertTrue(app.stop.is_set())
+        app.root.destroy.assert_not_called()
+        app.busy = False
+        app.poll()
+        app.tray.stop.assert_called_once()
+        app.root.destroy.assert_called_once()
+
     def test_scheduled_summary(self):
         import desktop as d
         from datetime import datetime

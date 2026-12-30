@@ -5,22 +5,21 @@ import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import messagebox
+import monitor_ui as ui
 import sys
+from pathlib import Path
 import fgmon as f
 
-INK, GREEN, BG = "#153246", "#08776b", "#eef3f6"
 CORNERS = ("左上", "右上", "左下", "右下")
+ICON_PATH = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "FangguoMonitor.ico"
 
 
 def create_tray(events):
     import pystray
-    from PIL import Image, ImageDraw
+    from PIL import Image
 
-    image = Image.new("RGBA", (64, 64))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((0, 0, 63, 63), radius=14, fill=GREEN)
-    draw.line([(12, 33), (26, 47), (51, 17)], fill="white", width=8)
+    image = Image.open(ICON_PATH).convert("RGBA")
     menu = pystray.Menu(
         pystray.MenuItem("显示主窗口", lambda: events.put(("restore", "")), default=True),
         pystray.Menu.SEPARATOR,
@@ -112,7 +111,7 @@ def worker(events, stop, cfg, visible):
                         failures = 0
                         pending = sum(isinstance(v,dict) and v.get("pending",False) for v in state.values())
                         info = ("未查到批次，请检查日期或权限" if status == "empty" else
-                                f'{result["rows"]} 个批次 · {result["offenders"]} 个有作废 · {result["alerts"]} 条变动提醒 · {pending} 个待补查')
+                                f'{result["summary"]} · 本轮提醒 {result["alerts"]} 个批次 · 待补查 {pending} 个批次')
                         events.put(("status", info))
                         if visible:
                             visible = False
@@ -139,7 +138,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("方果  ·  批次作废监控")
-        root.configure(bg=BG)
+        root.iconbitmap(str(ICON_PATH))
         root.option_add("*Font", ("Microsoft YaHei UI",10))
         self.cfg = dict(f.DEFAULT_CONFIG, **f.read_json(f.CONFIG_FILE, {}))
         self.events = queue.Queue()
@@ -150,37 +149,7 @@ class App:
         self.sound = tk.BooleanVar(value=self.cfg["sound"])
         self.interval = tk.StringVar(value=self.cfg["interval_sec"])
         self.days = tk.StringVar(value=self.cfg["lookback_days"])
-        top = tk.Frame(root,bg=INK,padx=22,pady=16)
-        top.pack(fill="x")
-        tk.Label(top,text="批次作废监控",bg=INK,fg="white",font=("Microsoft YaHei UI",16,"bold")).pack(anchor="w")
-        self.status = tk.Label(top,text="已停止   ·   首次使用请先登录方果",bg=INK,fg="#97e5d9",wraplength=520,justify="left")
-        self.status.pack(anchor="w",pady=(5,0))
-        def card():
-            box = tk.Frame(root,bg="white",padx=18,pady=14)
-            box.pack(fill="both",padx=16,pady=(12,0))
-            return box
-        controls = card()
-        self.toggle = self.button(controls,"开始监控",self.switch,True)
-        self.login = self.button(controls,"登录方果",lambda:self.start(True))
-        self.button(controls,"收起到托盘",self.hide)
-        settings = card()
-        for i,(label,var) in enumerate([("扫描间隔（秒）",self.interval),("查询天数",self.days)]):
-            tk.Label(settings,text=label,bg="white",fg=INK).grid(row=0,column=i*2,sticky="w")
-            ttk.Entry(settings,textvariable=var,width=7).grid(row=0,column=i*2+1,padx=(6,18))
-        tk.Checkbutton(settings,text="提示音",variable=self.sound,bg="white").grid(row=0,column=4)
-        tk.Label(settings,text="弹窗位置",bg="white",fg=INK).grid(row=1,column=0,sticky="w",pady=14)
-        corners=tk.Frame(settings,bg="white")
-        corners.grid(row=1,column=1,columnspan=4,sticky="w")
-        for c in CORNERS:
-            tk.Radiobutton(corners,text=c,value=c,variable=self.corner,bg="white",selectcolor="#d6f4ec",indicatoron=False,relief="flat",width=7,pady=5).pack(side="left",padx=3)
-        actions=tk.Frame(settings,bg="white")
-        actions.grid(row=2,columnspan=5,sticky="w")
-        self.button(actions,"保存设置",self.save,True)
-        self.button(actions,"预览弹窗",self.preview)
-        history=card()
-        tk.Label(history,text="本次运行记录",fg=INK,bg="white",font=("Microsoft YaHei UI",11,"bold")).pack(anchor="w")
-        self.history=self.textbox(history,8)
-        tk.Label(root,text="每日汇总  10:00、13:00、15:00、17:00\n点 × 收起到托盘，单击托盘图标恢复，右键退出监控。",fg="#486478",bg=BG).pack(pady=8)
+        ui.dashboard(self, root, ICON_PATH, CORNERS)
         self.tray = None
         try:
             self.tray = create_tray(self.events)
@@ -209,26 +178,16 @@ class App:
         self.root.lift()
         self.root.focus_force()
 
-    def button(self,parent,title,action,primary=False):
-        b=tk.Button(parent,text=title,command=action,bg=GREEN if primary else BG,fg="white" if primary else INK,relief="flat",padx=17,pady=6,cursor="hand2")
-        b.pack(side="left",padx=(0,10))
-        return b
-
-    def textbox(self,parent,height):
-        box=tk.Frame(parent,bg="white")
-        box.pack(fill="both",expand=True,pady=6)
-        t=tk.Text(box,width=52 if height==8 else 39,height=height,wrap="char",relief="flat",fg=INK,state="disabled")
-        scroll=ttk.Scrollbar(box,command=t.yview)
-        scroll.pack(side="right",fill="y")
-        t.configure(yscrollcommand=scroll.set)
-        t.pack(fill="both",expand=True)
-        return t
-
-    def record(self,msg):
-        self.history.configure(state="normal")
-        self.history.insert("1.0",time.strftime("%H:%M:%S   ")+msg+"\n\n")
-        self.history.delete("500.0","end")
-        self.history.configure(state="disabled")
+    def record(self, msg, kind="status"):
+        t = self.history
+        t.configure(state="normal")
+        head, _, more = msg.partition("\n")
+        t.insert("1.0", time.strftime("%H:%M:%S\t"), "time",
+                 "提醒\t" if kind == "alert" else "状态\t", kind,
+                 head+"\n", "detail", more+"\n" if more else "", "extra")
+        t.delete("500.0", "end")
+        t.configure(state="disabled")
+        t.yview_moveto(0)
 
     def save(self):
         try:
@@ -249,32 +208,28 @@ class App:
         return True
 
     def preview(self):
-        self.show("示例批次 A001   ·   新增 1 条作废\n订单 DEMO-01   条码 000001",True)
+        self.show(f.format_alert_text(dict(batchNo="A001", voidCount=1, note="新增条码",
+                  orders=[dict(tid="DEMO-01", barCode="000001")])), True)
 
     def show(self,msg,preview=False):
         if preview or not self.popup or not self.popup.winfo_exists():
-            w=tk.Toplevel(self.root)
-            w.withdraw()
-            w.overrideredirect(True)
-            w.attributes("-topmost",True)
-            w.configure(bg="white",highlightbackground=GREEN,highlightthickness=2)
-            tk.Label(w,text="弹窗预览" if preview else "方果  ·  监控提醒",bg=GREEN,fg="white",anchor="w",padx=14,pady=9).pack(fill="x")
-            body=tk.Frame(w,bg="white",padx=12,pady=8)
-            body.pack(fill="both")
-            w.content=self.textbox(body,5)
-            self.button(body,"知道了",w.destroy,True)
-            if preview:
-                w.after(7000,w.destroy)
-            else:
-                self.popup=w
+            w = ui.notification(self.root, preview)
+
+            def anchor(event):
+                if event.widget is w:
+                    x, y = position(w.corner, event.width, event.height)
+                    if (event.x, event.y) != (x, y):
+                        w.geometry(f"+{x}+{y}")
+            w.bind("<Configure>", anchor, add="+")
+            if not preview:
+                self.popup = w
         else:
-            w=self.popup
-        w.content.configure(state="normal")
-        w.content.insert("1.0",msg+"\n\n")
-        w.content.see("1.0")
-        w.content.configure(state="disabled")
+            w = self.popup
+        ui.append_notice(w, msg)
+        corner = self.corner.get() if preview else self.cfg["corner"]
+        w.corner = corner
         w.update_idletasks()
-        x,y=position(self.corner.get() if preview else self.cfg["corner"],w.winfo_reqwidth(),w.winfo_reqheight())
+        x, y = position(corner, w.winfo_reqwidth(), w.winfo_reqheight())
         w.geometry(f"+{x}+{y}")
         w.deiconify()
         w.lift()
@@ -295,7 +250,8 @@ class App:
             return
         self.busy=True
         self.stop.clear()
-        self.toggle.configure(text="停止监控")
+        self.toggle.configure(text="■   停止监控")
+        ui.paint(self.toggle, "stop")
         self.login.configure(state="disabled")
         def run():
             try:
@@ -315,16 +271,17 @@ class App:
             if kind=="exit":
                 self.close()
                 continue
-            self.record(msg)
+            self.record(msg, kind)
             if kind=="alert":
                 self.show(msg)
             elif kind=="done":
                 self.busy=False
-                self.toggle.configure(text="开始监控",state="normal")
+                self.toggle.configure(text="▶   开始监控",state="normal")
+                ui.paint(self.toggle, "green")
                 self.login.configure(state="normal")
                 self.status.configure(text=msg)
             elif not self.stop.is_set():
-                self.status.configure(text=time.strftime("%H:%M:%S   ")+msg)
+                self.status.configure(text=time.strftime("●   %H:%M:%S    ")+msg)
         if self.closing and not self.busy:
             if self.tray:
                 self.tray.stop()
@@ -344,7 +301,7 @@ if __name__=="__main__":
     lock=f.acquire_lock()
     if not lock:
         root.withdraw()
-        messagebox.showinfo("方果","已有监控程序运行。请单击系统托盘里的绿色对勾图标恢复窗口。")
+        messagebox.showinfo("方果","已有监控程序运行。请单击系统托盘里的青绿色方果图标恢复窗口。")
         root.destroy()
     else:
         app=App(root)
