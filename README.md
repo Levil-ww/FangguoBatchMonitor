@@ -67,6 +67,7 @@ python fgmon.py --login    :: 首次登录 / 重新登录
 python fgmon.py --once     :: 只查一次，打印结果（核对用）
 python fgmon.py --dump     :: 查一次并导出接口原始返回到 dump/
 python fgmon.py --visible  :: 监控时也显示浏览器窗口（调试用）
+python fgmon.py --days 3   :: 临时查询最近 3 天的批次（默认 1 = 当天）
 python fgmon.py --reset    :: 清空已提醒记录，下次全部重新提醒
 ```
 
@@ -79,7 +80,7 @@ python fgmon.py --reset    :: 清空已提醒记录，下次全部重新提醒
   "interval_sec": 60,
   "headless": true,
   "sound": true,
-  "lookback_days": 2,
+  "lookback_days": 1,
   "max_detail_per_scan": 5
 }
 ```
@@ -87,8 +88,10 @@ python fgmon.py --reset    :: 清空已提醒记录，下次全部重新提醒
 - `interval_sec`：扫描间隔秒数，最小 15
 - `headless`：`true` 后台无窗口；改 `false` 可看到浏览器窗口
 - `sound`：弹窗时是否响提示音
-- `lookback_days`：扫描最近几天的批次（默认 2 天）
+- `lookback_days`：查询最近几天的批次，**默认 1 = 只看当天**（与页面默认的「合批次时间 = 今天」一致）；想兜住跨天的旧批次，改成 2 或 3
 - `max_detail_per_scan`：每轮最多查几个批次的作废明细，防止一轮拖太久
+
+配置改完保存即可，下一轮扫描生效；也可以用命令行临时覆盖：`python fgmon.py --days 3`。
 
 程序保证同一时间只有一个实例在跑（占用本机端口 `50573`），重复启动会直接退出。
 

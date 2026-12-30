@@ -42,7 +42,7 @@ DEFAULT_CONFIG = {
     "interval_sec": 60,      # 扫描间隔（秒），最小 15
     "headless": True,        # 后台无窗口运行
     "sound": True,           # 弹窗时响提示音
-    "lookback_days": 2,      # 往前看几天内的批次
+    "lookback_days": 1,      # 往前看几天内的批次，1 = 只看当天
     "max_detail_per_scan": 5 # 每轮最多查几个批次的作废明细
 }
 
@@ -92,8 +92,7 @@ def load_config():
     saved = read_json(CONFIG_FILE, {})
     if saved:
         cfg.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG})
-    if not CONFIG_FILE.exists():
-        write_json(CONFIG_FILE, cfg)
+    write_json(CONFIG_FILE, cfg)  # 每次写回，保证新增配置项也能在文件里看到
     return cfg
 
 
@@ -483,19 +482,29 @@ def order_key(order):
 
 # ---------------------------------------------------------------- 运行控制
 
-def launch(pw, headless):
-    return pw.chromium.launch_persistent_context(
-        user_data_dir=str(PROFILE_DIR),
-        channel="msedge",
-        headless=headless,
-        args=[
-            "--disable-blink-features=AutomationControlled",
-            "--no-first-run",
-            "--no-default-browser-check",
-        ],
-        locale="zh-CN",
-        viewport={"width": 1440, "height": 900},
-    )
+def launch(pw, headless, attempts=4):
+    """启动浏览器。配置目录偶尔会被上一轮残留的 Edge 占用，这里重试几次。"""
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            return pw.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR),
+                channel="msedge",
+                headless=headless,
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ],
+                locale="zh-CN",
+                viewport={"width": 1440, "height": 900},
+            )
+        except Exception as exc:
+            last_error = exc
+            first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            log("浏览器启动失败（第 %d/%d 次）：%s" % (attempt + 1, attempts, first_line))
+            time.sleep(5)
+    raise last_error
 
 
 def open_page(ctx):
@@ -646,12 +655,15 @@ def main():
     parser.add_argument("--once", action="store_true", help="只扫描一次并打印结果（核对用）")
     parser.add_argument("--dump", action="store_true", help="扫描一次并导出接口原始返回")
     parser.add_argument("--visible", action="store_true", help="监控时显示浏览器窗口")
+    parser.add_argument("--days", type=int, default=0, help="查询最近几天的批次（默认 1 = 当天）")
     parser.add_argument("--reset", action="store_true", help="清空已提醒记录")
     args = parser.parse_args()
 
     cfg = load_config()
     if args.visible:
         cfg["headless"] = False
+    if args.days and args.days > 0:
+        cfg["lookback_days"] = args.days
 
     if args.reset:
         write_json(STATE_FILE, {})
