@@ -397,7 +397,10 @@ def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False
                 log("  批次 %s 作废明细查询失败：%s" % (b["batchNo"], data.get("msg")))
                 continue
             orders = extract_orders(data)
-            log("  批次 %s 查到作废订单 %d 条：" % (b["batchNo"], len(orders)))
+            log("  批次 %s 查到作废条码 %d 条（批次行作废数 %d）："
+                % (b["batchNo"], len(orders), b["voidCount"]))
+            if len(orders) != b["voidCount"]:
+                log("      注意：作废数量与明细条数不一致，接口口径可能变了")
             for order in orders[:10]:
                 log("      订单 %s  条码 %s  %s"
                     % (order.get("tid") or order.get("sysTid") or "-",
@@ -424,6 +427,9 @@ def scan_cycle(page, cfg, state, notifier, dry=False, dump=False, baseline=False
             status, data = api_call(page, DETAIL_API, detail_payload(batch_no, days))
             if status == "ok":
                 orders = extract_orders(data)
+                if len(orders) != count:
+                    log("注意：批次 %s 作废数量 %d 与查到的作废条码 %d 条不一致"
+                        % (batch_no, count, len(orders)))
             else:
                 log("批次 %s 作废明细查询失败：%s" % (batch_no, data.get("msg")))
 
