@@ -341,20 +341,19 @@ def attach_positions(page, alert):
 def format_alert_text(alert):
     stamp = alert.get("at") or datetime.now().strftime("%H:%M")
 
-    # 同一个订单可能有多个条码，按订单号合并显示
-    groups, index = [], {}
-    for order in alert.get("orders") or []:
+    # 按批次行号升序，未知行号放最后。只合并相邻的同一订单，避免打乱序号。
+    groups = []
+    orders = sorted(alert.get("orders") or [], key=lambda row: row.get("position") or float("inf"))
+    for order in orders:
         main = order.get("tid") or order.get("sysTid") or ""
         barcode = order.get("barCode") or ""
         if not (main or barcode):
             continue
-        if main and main in index:
-            group = index[main]
+        if main and groups and groups[-1]["main"] == main:
+            group = groups[-1]
         else:
             group = {"main": main, "barcodes": {}}
             groups.append(group)
-            if main:
-                index[main] = group
         if barcode and barcode not in group["barcodes"]:
             group["barcodes"][barcode] = str(order.get("position") or "—")
 

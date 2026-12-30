@@ -3,7 +3,7 @@ from changes import reconcile
 
 
 class Changes(unittest.TestCase):
-    def test_positions_follow_grouped_barcodes(self):
+    def test_positions_sort_across_interleaved_orders(self):
         import fgmon as f
         from unittest.mock import Mock
         page = Mock()
@@ -16,8 +16,17 @@ class Changes(unittest.TestCase):
         page.evaluate.assert_called_once_with(f.API_JS, dict(
             url=f.BATCH_ROWS_API, payload={"batchNo": "A"}, method="GET"))
         msg = f.format_alert_text(alert)
-        self.assertIn("批次 A  序号 7、2、4 · 当前作废 3 条", msg)
-        self.assertIn("one（条码 g、b）、two（条码 d）", msg)
+        self.assertIn("批次 A  序号 2、4、7 · 当前作废 3 条", msg)
+        self.assertIn("one（条码 b）、two（条码 d）、one（条码 g）", msg)
+
+    def test_numeric_positions_and_unknown_last(self):
+        import fgmon as f
+        alert = dict(batchNo="A", voidCount=3, orders=[
+            dict(tid="two", barCode="x"), dict(tid="one", barCode="b", position=10),
+            dict(tid="one", barCode="a", position=2)])
+        msg = f.format_alert_text(alert)
+        self.assertIn("序号 2、10、—", msg)
+        self.assertIn("one（条码 a、b）、two（条码 x）", msg)
 
     def test_missing_positions_preserve_alert(self):
         import fgmon as f
