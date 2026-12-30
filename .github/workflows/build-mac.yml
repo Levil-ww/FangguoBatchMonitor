@@ -2,6 +2,9 @@ name: Build Mac apps
 on:
   push:
     branches: [build/mac-app-1230]
+concurrency:
+  group: mac-app-1230
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -10,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-latest
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
@@ -28,7 +31,7 @@ jobs:
         run: |
           app="dist/方果批次监控.app"
           exe="$app/Contents/MacOS/方果批次监控"
-          lipo -verify_arch "${{ matrix.arch }}" "$exe"
+          lipo "$exe" -verify_arch "${{ matrix.arch }}"
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
           "$exe" &
@@ -43,3 +46,4 @@ jobs:
           name: FangguoMonitor-${{ matrix.arch }}
           path: FangguoMonitor-*.zip
           compression-level: 0
+
