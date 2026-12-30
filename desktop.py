@@ -7,6 +7,7 @@ import time
 import tkinter as tk
 from tkinter import messagebox
 import monitor_ui as ui
+import startup
 import sys
 from pathlib import Path
 import fgmon as f
@@ -31,8 +32,16 @@ def create_tray(events):
 
 
 def position(corner, width, height):
-    r = RECT()
-    if not ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(r), 0):
+    if sys.platform == "darwin":
+        from AppKit import NSScreen
+        screen = NSScreen.screens()[0]
+        area = screen.visibleFrame()
+        left = int(area.origin.x)
+        top = int(screen.frame().size.height - area.origin.y - area.size.height)
+        r = RECT(left, top, left + int(area.size.width), top + int(area.size.height))
+    else:
+        r = RECT()
+    if sys.platform == "win32" and not ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(r), 0):
         raise ctypes.WinError()
     x = r.left+16 if corner.startswith("左") else r.right-width-16
     y = r.top+16 if corner.endswith("上") else r.bottom-height-16
@@ -81,6 +90,9 @@ class ScanSession:
 
 
 def worker(events, stop, cfg, visible):
+    channel = f.select_browser(cfg["browser"])
+    visible = visible or not f.has_profile(channel)
+    name = f.BROWSERS[channel]
     from playwright.sync_api import sync_playwright
     state = f.read_json(f.STATE_FILE, {})
     session = ScanSession(events, datetime.now())
@@ -88,8 +100,8 @@ def worker(events, stop, cfg, visible):
     with sync_playwright() as pw:
         while not stop.is_set():
             try:
-                events.put(("status", "等待 Edge 登录" if visible else "正在连接方果…"))
-                ctx = f.launch(pw, not visible, attempts=1)
+                events.put(("status", f"等待 {name} 登录" if visible else f"正在通过 {name} 连接方果…"))
+                ctx = f.launch(pw, not visible and cfg.get("headless", True), channel=channel, attempts=1)
                 try:
                     page = f.open_page(ctx)
                     while not stop.is_set():
@@ -101,7 +113,7 @@ def worker(events, stop, cfg, visible):
                         status = result["status"]
                         if status == "login":
                             if not visible:
-                                events.put(("alert", "登录已失效，请在 Edge 窗口中重新登录。"))
+                                events.put(("alert", f"登录已失效，请在 {name} 窗口中重新登录。"))
                                 visible = True
                                 break
                             stop.wait(4)
@@ -138,26 +150,48 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("方果  ·  批次作废监控")
-        root.iconbitmap(str(ICON_PATH))
-        root.option_add("*Font", ("Microsoft YaHei UI",10))
+        if sys.platform == "win32":
+            root.iconbitmap(str(ICON_PATH))
+        root.option_add("*Font", (ui.FONT,10))
         self.cfg = dict(f.DEFAULT_CONFIG, **f.read_json(f.CONFIG_FILE, {}))
         self.events = queue.Queue()
         self.stop = threading.Event()
         self.busy = self.closing = False
         self.popup = None
+        self.browser = tk.StringVar(value=f.BROWSERS.get(self.cfg.get("browser"), "自动"))
         self.corner = tk.StringVar(value=self.cfg["corner"])
+        self.autostart = tk.BooleanVar()
+        try:
+            self.autostart.set(startup.enabled())
+        except OSError as exc:
+            messagebox.showwarning("无法读取开机启动项", str(exc))
         self.sound = tk.BooleanVar(value=self.cfg["sound"])
         self.interval = tk.StringVar(value=self.cfg["interval_sec"])
         self.days = tk.StringVar(value=self.cfg["lookback_days"])
         ui.dashboard(self, root, ICON_PATH, CORNERS)
         self.tray = None
-        try:
-            self.tray = create_tray(self.events)
-        except Exception as exc:
-            self.record(f"托盘初始化失败：{exc}")
-        root.protocol("WM_DELETE_WINDOW",self.hide)
-        root.bind("<Unmap>", self.on_minimize)
+        if sys.platform == "darwin":
+            root.protocol("WM_DELETE_WINDOW", root.iconify)
+            root.createcommand("tk::mac::Quit", self.close)
+        else:
+            try:
+                self.tray = create_tray(self.events)
+            except Exception as exc:
+                self.record(f"托盘初始化失败：{exc}")
+            root.protocol("WM_DELETE_WINDOW",self.hide)
+            root.bind("<Unmap>", self.on_minimize)
         root.after(150,self.poll)
+
+    def background(self):
+        if not self.busy or self.closing:
+            self.root.deiconify()
+        elif sys.platform == "darwin":
+            self.root.iconify()
+        elif self.tray and self.tray.visible:
+            self.root.withdraw()
+        else:
+            self.root.deiconify()
+            self.record("托盘暂不可用，已保留主窗口。")
 
     def on_minimize(self, event):
         if event.widget is self.root and self.root.state() == "iconic":
@@ -197,13 +231,21 @@ class App:
         except ValueError:
             messagebox.showwarning("检查设置","扫描间隔请输入 15 至 86400 秒，查询天数请输入 1 至 365 天。")
             return False
-        new=dict(self.cfg,corner=self.corner.get(),sound=self.sound.get(),interval_sec=sec,lookback_days=days)
+        channel = next(k for k, v in f.BROWSERS.items() if v == self.browser.get())
+        new=dict(self.cfg,browser=channel,corner=self.corner.get(),sound=self.sound.get(),interval_sec=sec,lookback_days=days)
         try:
             f.write_json(f.CONFIG_FILE,new)
         except OSError as e:
             messagebox.showerror("无法保存",str(e))
             return False
         self.cfg.update(new)
+        try:
+            if self.autostart.get() != startup.enabled():
+                startup.configure(self.autostart.get())
+                self.record("开机自动启动监控已" + ("开启" if self.autostart.get() else "关闭"))
+        except OSError as exc:
+            messagebox.showerror("无法修改开机启动项", str(exc))
+            return False
         self.record("已保存设置，弹窗位置为"+new["corner"])
         return True
 
@@ -252,10 +294,11 @@ class App:
         self.stop.clear()
         self.toggle.configure(text="■   停止监控")
         ui.paint(self.toggle, "stop")
+        self.browser_box.configure(state="disabled")
         self.login.configure(state="disabled")
         def run():
             try:
-                worker(self.events,self.stop,self.cfg,visible or not f.PROFILE_DIR.exists())
+                worker(self.events,self.stop,self.cfg,visible)
             except Exception as e:
                 self.events.put(("alert",str(e)))
             finally:
@@ -278,6 +321,7 @@ class App:
                 self.busy=False
                 self.toggle.configure(text="▶   开始监控",state="normal")
                 ui.paint(self.toggle, "green")
+                self.browser_box.configure(state="readonly")
                 self.login.configure(state="normal")
                 self.status.configure(text=msg)
             elif not self.stop.is_set():
@@ -295,16 +339,29 @@ class App:
             self.switch()
 
 
-if __name__=="__main__":
-    ctypes.windll.user32.SetProcessDPIAware()
+def main(start=False, options=None, background=False):
+    if sys.platform == "win32":
+        ctypes.windll.user32.SetProcessDPIAware()
     root=tk.Tk()
     lock=f.acquire_lock()
     if not lock:
         root.withdraw()
-        messagebox.showinfo("方果","已有监控程序运行。请单击系统托盘里的青绿色方果图标恢复窗口。")
+        if not background:
+            messagebox.showinfo("方果","已有监控程序运行，请从程序坞或系统托盘恢复窗口。")
         root.destroy()
     else:
+        if background and sys.platform == "win32":
+            root.withdraw()
         app=App(root)
-        if "--start" in sys.argv:
+        if options:
+            app.days.set(options["lookback_days"])
+            app.cfg["headless"] = options["headless"]
+        if start:
             app.start(False)
+        if background:
+            root.after(800, app.background)
         root.mainloop()
+
+
+if __name__ == "__main__":
+    main("--start" in sys.argv, background="--background" in sys.argv)

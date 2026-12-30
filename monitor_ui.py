@@ -1,5 +1,6 @@
-"""Windows desktop presentation for the batch monitor."""
+"""Desktop presentation for the batch monitor."""
 import ctypes
+import sys
 import re
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -8,7 +9,8 @@ from PIL import Image, ImageDraw, ImageTk
 NAV, INK, GREEN = "#173653", "#142b45", "#098779"
 BG, LINE, MUTED = "#f2f6fb", "#dce5ef", "#587087"
 WHITE = "#ffffff"
-FONT = "Microsoft YaHei UI"
+MAC = sys.platform == "darwin"
+FONT = "PingFang SC" if MAC else "Microsoft YaHei UI"
 
 
 def label(parent, text, size=10, color=INK, bold=False, **kw):
@@ -76,8 +78,7 @@ def panel(parent, fill=WHITE, edge=LINE, padx=18, pady=14):
 
 def dashboard(app, root, icon, corners):
     root.configure(bg=BG)
-    root.minsize(978, 550)
-    side = tk.Frame(root, bg=NAV, padx=10, pady=26)
+    side = tk.Frame(root, bg=NAV, padx=8, pady=19)
     side.pack(side="left", fill="y")
     brand = tk.Frame(side, bg=NAV)
     brand.pack(pady=(0, 8))
@@ -86,46 +87,55 @@ def dashboard(app, root, icon, corners):
     tk.Label(brand, image=brand.logo, bg=NAV).pack(side="left")
     label(brand, " 方果", 18, WHITE, True).pack(side="left")
     label(side, "批次作废监控", 10, "#bed3e5").pack(pady=(0, 30))
-    page = tk.Frame(root, bg=BG, padx=19, pady=20)
+    page = tk.Frame(root, bg=BG, padx=14, pady=14)
     page.pack(fill="both", expand=True)
     top = tk.Frame(page, bg=BG)
-    top.pack(fill="x", pady=(0, 16))
+    top.pack(fill="x", pady=(0, 10))
     app.title = label(top, "批次作废监控", 19, INK, True)
     app.title.pack(side="left")
     app.login = login_button(top, lambda: app.start(True))
     app.toggle = action(top, "▶   开始监控", app.switch, 123, "green")
-    for b in (action(top, "▰   收起到托盘", app.hide, 123), app.login, app.toggle):
+    minimize = action(top, "收起到程序坞", root.iconify, 123) if MAC else action(top, "▰   收起到托盘", app.hide, 123)
+    for b in (minimize, app.login, app.toggle):
         b.pack(side="right", padx=(9, 0))
     app.status = label(page, "●   已停止    ·    首次使用请先登录方果", 10, GREEN,
-                       anchor="w", justify="left", wraplength=740)
-    app.status.pack(anchor="w", pady=(0, 16))
+                       anchor="w", justify="left", wraplength=660)
+    app.status.pack(anchor="w", pady=(0, 10))
     footer = tk.Frame(page, bg=BG)
-    footer.pack(side="bottom", fill="x", pady=(14, 0))
+    footer.pack(side="bottom", fill="x", pady=(10, 0))
     label(footer, "◷   每日汇总", 10, INK, True).pack(side="left")
     label(footer, "     10:00     13:00     15:00     17:00", 10, MUTED).pack(side="left")
-    label(footer, "关闭窗口后继续在托盘运行", 9, MUTED).pack(side="right")
+    label(footer, "关闭窗口后继续运行，⌘Q 退出" if MAC else "关闭窗口后继续在托盘运行", 9, MUTED).pack(side="right")
 
-    settings, box = panel(page)
+    settings, box = panel(page, padx=14, pady=11)
     label(box, "⚙   监控设置", 12, INK, True).pack(anchor="w", pady=(0, 12))
+    browser = tk.Frame(box, bg=WHITE)
+    browser.pack(side="top", anchor="w", pady=(0, 10))
+    label(browser, "登录浏览器").pack(side="left")
+    app.browser_box = ttk.Combobox(browser, textvariable=app.browser, state="readonly",
+                                   values=("自动", "Edge", "Chrome"), width=9)
+    app.browser_box.pack(side="left", padx=10)
+    tk.Checkbutton(browser, text="开机自动启动监控", variable=app.autostart, bg=WHITE,
+                   activebackground=WHITE, fg=INK, cursor="hand2").pack(side="left", padx=(12, 0))
     actions = tk.Frame(box, bg=WHITE)
     actions.pack(side="right")
-    action(actions, "✓   保存设置", app.save, 139, "green").pack(pady=(0, 9))
-    action(actions, "预览弹窗", app.preview, 139).pack()
-    tk.Frame(box, bg=LINE, width=1).pack(side="right", fill="y", padx=20)
+    action(actions, "✓   保存设置", app.save, 112, "green").pack(pady=(0, 9))
+    action(actions, "预览弹窗", app.preview, 112).pack()
+    tk.Frame(box, bg=LINE, width=1).pack(side="right", fill="y", padx=14)
     fields = tk.Frame(box, bg=WHITE)
     fields.pack(anchor="w")
     for name, var, limit in [("扫描间隔（秒）", app.interval, 86400), ("查询天数", app.days, 365)]:
         label(fields, name).pack(side="left")
         ttk.Spinbox(fields, textvariable=var, from_=15 if var is app.interval else 1,
-                    to=limit, width=7, justify="center").pack(side="left", padx=(9, 28), ipady=4)
+                    to=limit, width=7, justify="center").pack(side="left", padx=(7, 20), ipady=4)
     tk.Checkbutton(fields, text="提示音", variable=app.sound, bg=WHITE,
                    activebackground=WHITE, fg=INK, cursor="hand2").pack(side="left")
     row = tk.Frame(box, bg=WHITE)
-    row.pack(anchor="w", pady=(15, 0))
+    row.pack(anchor="w", pady=(11, 0))
     label(row, "弹窗位置").pack(side="left", padx=(0, 18))
     options = {}
     for name in corners:
-        btn = action(row, "", lambda c=name: app.corner.set(c), 100, height=36)
+        btn = action(row, "", lambda c=name: app.corner.set(c), 83, height=35)
         btn.pack(side="left", padx=(0, 7))
         options[name] = btn
 
@@ -137,44 +147,51 @@ def dashboard(app, root, icon, corners):
     app.corner.trace_add("write", select)
     select()
 
-    history, log = panel(page)
+    history, log = panel(page, padx=14, pady=11)
     label(log, "☷   运行记录", 12, INK, True).pack(anchor="w", pady=(0, 10))
     table_head = tk.Frame(log, bg="#edf2f8", pady=7)
     table_head.pack(fill="x")
-    for title, width in [("时间", 95), ("类型", 85), ("记录详情", 150)]:
+    time_width, kind_width = 80, 55
+    detail_start = time_width + kind_width
+    for title, width in [("时间", time_width), ("类型", kind_width), ("记录详情", 150)]:
         cell = tk.Frame(table_head, bg=table_head["bg"], width=width, height=22)
         cell.pack(side="left")
         cell.pack_propagate(False)
         label(cell, title, 10, INK, True).pack(anchor="w", padx=9)
-    app.history = scroll_text(log, 8, WHITE)
-    app.history.configure(tabs=(95, 180), padx=9, spacing1=8, spacing3=8)
+    app.history = scroll_text(log, 5, WHITE)
+    app.history.configure(tabs=(time_width, detail_start), padx=9, spacing1=6, spacing3=6)
     app.history.tag_configure("time", foreground=MUTED)
     app.history.tag_configure("status", foreground=GREEN)
     app.history.tag_configure("alert", foreground="#bd3949")
-    app.history.tag_configure("detail", lmargin2=180)
-    app.history.tag_configure("extra", lmargin1=180, lmargin2=180)
+    app.history.tag_configure("detail", lmargin2=detail_start)
+    app.history.tag_configure("extra", lmargin1=detail_start, lmargin2=detail_start)
     nav = []
 
     def navigate(index):
         settings.pack_forget()
         history.pack_forget()
         if index != 1:
-            settings.pack(fill="x", pady=(0, 14))
+            settings.pack(fill="x", pady=(0, 10))
         if index != 2:
             history.pack(fill="both", expand=True)
         app.title.configure(text=["批次作废监控", "运行记录", "监控设置"][index])
         for i, btn in enumerate(nav):
             paint(btn, "selected" if i == index else "nav")
     for i, title in enumerate(["⌂    监控首页", "◷    运行记录", "⚙    监控设置"]):
-        btn = action(side, title, lambda n=i: navigate(n), 142, "nav", 43)
+        btn = action(side, title, lambda n=i: navigate(n), 116, "nav", 43)
         btn.pack(pady=3)
         nav.append(btn)
+    if MAC:
+        action(side, "退出监控", app.close, 116, "nav").pack(side="bottom")
     action(side, "ⓘ    关于方果", lambda: messagebox.showinfo("关于方果",
-           "方果 · 批次作废监控\n\n单击托盘图标恢复窗口，右键可退出监控。", parent=root),
-           142, "nav").pack(side="bottom")
+           "方果 · 批次作废监控\n\n"+("从程序坞恢复窗口，⌘Q 退出。" if MAC else "单击托盘图标恢复窗口，右键可退出监控。"), parent=root),
+           116, "nav").pack(side="bottom")
     navigate(0)
     root.update_idletasks()
-    root.minsize(max(978, root.winfo_reqwidth()), max(550, root.winfo_reqheight()-130))
+    width = max(852, root.winfo_reqwidth())
+    height = max(560, root.winfo_reqheight())
+    root.minsize(width, height - 60)
+    root.geometry(f"{width}x{height}")
 
 
 def scroll_text(parent, height, bg):
@@ -221,7 +238,8 @@ def notification(root, preview):
     w.content.tag_configure("warning", foreground="#d94754", font=(FONT, 11, "bold"))
     w.content.tag_configure("field", foreground=MUTED)
     action(body, "知道了", w.destroy, 108, "green", 35).pack(side="right", pady=(11, 0))
-    w.bind("<Configure>", lambda e: round_window(w) if e.widget is w else None)
+    if not MAC:
+        w.bind("<Configure>", lambda e: round_window(w) if e.widget is w else None)
     if preview:
         w.after(7000, w.destroy)
     return w

@@ -7,7 +7,7 @@
 
 常用命令：
     python fgmon.py            后台常驻监控（默认每 60 秒扫一次）
-    python fgmon.py --login    首次登录：弹出可见 Edge 窗口，手动登录后自动保存
+    python fgmon.py --login    首次登录：弹出可见浏览器窗口，手动登录后自动保存
     python fgmon.py --once     只扫一次，打印识别结果（核对用，不弹窗）
     python fgmon.py --dump     扫一次并把接口原始返回导出到 dump/
     python fgmon.py --visible  监控时也显示浏览器窗口（调试用）
@@ -15,6 +15,7 @@
 """
 
 import argparse
+import os
 import json
 import queue
 import socket
@@ -27,7 +28,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 BASE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-PROFILE_DIR = BASE_DIR / "edge-profile"
+if sys.platform == "darwin":
+    BASE_DIR = Path.home() / "Library/Application Support/FangguoBatchMonitor"
+    BASE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+BROWSERS = {"auto": "自动", "msedge": "Edge", "chrome": "Chrome"}
+
 CONFIG_FILE = BASE_DIR / "config.json"
 STATE_FILE = BASE_DIR / "state.json"
 LOG_FILE = BASE_DIR / "fgmon.log"
@@ -39,6 +45,7 @@ DETAIL_API = "/fgapp/order/factory/trade/details/page"
 LOCK_PORT = 50573
 
 DEFAULT_CONFIG = {
+    "browser": "auto",
     "corner": "右下",
     "interval_sec": 60,      # 扫描间隔（秒），最小 15
     "headless": True,        # 后台无窗口运行
@@ -475,14 +482,47 @@ def order_key(order):
 
 # ---------------------------------------------------------------- 运行控制
 
-def launch(pw, headless, attempts=4):
-    """启动浏览器。配置目录偶尔会被上一轮残留的 Edge 占用，这里重试几次。"""
+def profile_dir(channel):
+    return BASE_DIR / ("edge-profile" if channel == "msedge" else "chrome-profile")
+
+
+def has_profile(channel):
+    path = profile_dir(channel)
+    return path.is_dir() and any(path.iterdir())
+
+
+def installed(channel):
+    edge = channel == "msedge"
+    if sys.platform == "darwin":
+        name = "Microsoft Edge" if edge else "Google Chrome"
+        return (Path("/Applications") / f"{name}.app/Contents/MacOS/{name}").is_file()
+    relative = "Microsoft/Edge/Application/msedge.exe" if edge else "Google/Chrome/Application/chrome.exe"
+    return any((Path(os.environ[key]) / relative).is_file()
+               for key in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)") if os.environ.get(key))
+
+
+def select_browser(choice):
+    if choice == "auto":
+        order = ("chrome", "msedge") if sys.platform == "darwin" else ("msedge", "chrome")
+        available = [c for c in order if installed(c)]
+        if available:
+            return next((c for c in available if has_profile(c)), available[0])
+        raise RuntimeError("未找到浏览器，请安装 Chrome 或 Edge 稳定版。")
+    if choice not in ("chrome", "msedge"):
+        raise ValueError("浏览器配置应为 auto、chrome 或 msedge。")
+    if not installed(choice):
+        raise RuntimeError(f"未找到 {BROWSERS[choice]}，请安装该浏览器或选择「自动」。")
+    return choice
+
+
+def launch(pw, headless, *, channel, attempts=4):
+    """启动浏览器。配置目录偶尔会被上一轮残留的浏览器占用，这里重试几次。"""
     last_error = None
     for attempt in range(attempts):
         try:
             return pw.chromium.launch_persistent_context(
-                user_data_dir=str(PROFILE_DIR),
-                channel="msedge",
+                user_data_dir=str(profile_dir(channel)),
+                channel=channel,
                 headless=headless,
                 args=[
                     "--disable-blink-features=AutomationControlled",
@@ -508,7 +548,7 @@ def open_page(ctx):
 
 
 def run_session(pw, cfg, state, notifier, visible):
-    ctx = launch(pw, headless=(cfg.get("headless", True) and not visible))
+    ctx = launch(pw, channel=cfg["browser"], headless=(cfg.get("headless", True) and not visible))
     try:
         page = open_page(ctx)
         interval = max(15, int(cfg.get("interval_sec", 60)))
@@ -547,12 +587,16 @@ def run_session(pw, cfg, state, notifier, visible):
 
 
 def monitor(cfg):
+    if sys.platform == "darwin":
+        # Cocoa requires Tk on the main thread.
+        import desktop
+        return desktop.main(start=True, options=cfg)
     lock = acquire_lock()
     if lock is None:
         log("已经有一个监控进程在运行了，本次不再启动。")
         return 0
 
-    if not PROFILE_DIR.exists() or not any(PROFILE_DIR.iterdir()):
+    if not has_profile(cfg["browser"]):
         log("还没登录过。请先在桌面版点击「登录方果」完成登录，再启动监控。")
         return 1
 
@@ -599,7 +643,7 @@ def run_once(cfg, dump=False):
                 log("（核对模式不弹窗）" + format_alert_text(alert).replace("\n", " "))
 
     with sync_playwright() as pw:
-        ctx = launch(pw, headless=cfg.get("headless", True))
+        ctx = launch(pw, channel=cfg["browser"], headless=cfg.get("headless", True))
         try:
             page = open_page(ctx)
             result = scan_cycle(page, cfg, state, _Silent(), dry=True, dump=dump)
@@ -622,7 +666,7 @@ def do_login(cfg):
     from playwright.sync_api import sync_playwright
     log("正在打开浏览器窗口，请用你的方果账号登录（登录后窗口会自动关闭）。")
     with sync_playwright() as pw:
-        ctx = launch(pw, headless=False)
+        ctx = launch(pw, channel=cfg["browser"], headless=False)
         try:
             page = ctx.new_page()
             page.goto(LIST_URL, wait_until="domcontentloaded", timeout=60000)
@@ -630,7 +674,7 @@ def do_login(cfg):
             while time.time() < deadline:
                 status, _data = api_call(page, BATCH_API, batch_list_payload(1))
                 if status == "ok":
-                    log("登录成功，登录状态已保存到 edge-profile。")
+                    log("登录成功，登录状态已保存。")
                     page.wait_for_timeout(2000)
                     return 0
                 page.wait_for_timeout(2500)
@@ -665,6 +709,11 @@ def main():
         if not (args.once or args.dump):
             return 0
 
+    try:
+        cfg["browser"] = select_browser(cfg["browser"])
+    except (RuntimeError, ValueError) as exc:
+        log(str(exc))
+        return 1
     if args.login:
         code = do_login(cfg)
         if code == 0 and not args.once:

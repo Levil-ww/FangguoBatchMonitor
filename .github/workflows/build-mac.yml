@@ -1,0 +1,45 @@
+name: Build Mac apps
+on:
+  push:
+    branches: [build/mac-app-1230]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: bash build-macos.sh
+      - name: Check bundle, launch and package
+        run: |
+          app="dist/方果批次监控.app"
+          exe="$app/Contents/MacOS/方果批次监控"
+          lipo -verify_arch "${{ matrix.arch }}" "$exe"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          "$exe" &
+          pid=$!
+          sleep 10
+          kill -0 "$pid"
+          lsof -a -p "$pid" -iTCP:50573 -sTCP:LISTEN
+          kill "$pid"
+          ditto -c -k --keepParent "$app" "FangguoMonitor-${{ matrix.arch }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FangguoMonitor-${{ matrix.arch }}
+          path: FangguoMonitor-*.zip
+          compression-level: 0
