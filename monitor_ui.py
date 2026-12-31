@@ -393,21 +393,28 @@ def append_notice(w, msg):
         if i:
             t.insert("insert", "\n\n")
         head, _, detail = block.partition("\n")
-        match = re.fullmatch(r"(\d+:\d+)\s+批次 (\S+)(?:  序号 (\S+))? · 当前作废 (\d+) 条\s*(.*)", head)
+        match = re.fullmatch(
+            r"(\d+:\d+)\s+批次 (\S+)(?:  序号 (\S+))? · "
+            r"(?:本次新增 (\d+) 条  )?批次作废总数 (\d+) 条\s*(.*)", head)
         if not match:
             t.insert("insert", head, "heading")
             if detail:
                 t.insert("insert", "\n"+detail)
             continue
-        stamp, batch, positions, count, note = match.groups()
+        stamp, batch, positions, added, count, note = match.groups()
         t.insert("insert", "●  ", "warning")
         t.insert("insert", "批次作废提醒    "+stamp, "heading")
         t.insert("insert", "\n批次号　　 ", "field")
         t.insert("insert", batch)
         t.insert("insert", "    序号  ", "field")
         t.insert("insert", positions or "—")
-        t.insert("insert", "\n当前作废　 ", "field")
-        t.insert("insert", count+" 条    "+note)
+        if added:
+            t.insert("insert", "\n本次新增　 ", "field")
+            t.insert("insert", added+" 条", "warning")
+        t.insert("insert", ("    " if added else "\n")+"批次作废总数  ", "field")
+        t.insert("insert", count+" 条")
+        if note:
+            t.insert("insert", "\n"+note, "field")
         detail = detail.strip()
         if detail.startswith("订单 "):
             for order in detail[3:].split("）、"):

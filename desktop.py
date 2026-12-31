@@ -286,8 +286,9 @@ class App:
         ui.data_dialog(win, ICON_PATH, f.BASE_DIR, storage.VERSION, lambda: os.startfile(f.BASE_DIR), clean)
 
     def preview(self):
-        self.show(f.format_alert_text(dict(batchNo="A001", voidCount=1, note="新增条码",
-                  orders=[dict(tid="DEMO-01", barCode="000001", position=7)])), True)
+        self.show(f.format_alert_text(dict(batchNo="A001", voidCount=4, note="新增条码",
+                  orders=[dict(tid="DEMO-01", barCode="000001", position=7),
+                          dict(tid="DEMO-01", barCode="000002", position=8)])), True)
 
     def show(self,msg,preview=False):
         if preview or not self.popup or not self.popup.winfo_exists():

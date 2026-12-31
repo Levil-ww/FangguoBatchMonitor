@@ -16,7 +16,7 @@ class Changes(unittest.TestCase):
         page.evaluate.assert_called_once_with(f.API_JS, dict(
             url=f.BATCH_ROWS_API, payload={"batchNo": "A"}, method="GET"))
         msg = f.format_alert_text(alert)
-        self.assertIn("批次 A  序号 2、4、7 · 当前作废 3 条", msg)
+        self.assertIn("批次 A  序号 2、4、7 · 批次作废总数 3 条", msg)
         self.assertIn("one（条码 b）、two（条码 d）、one（条码 g）", msg)
 
     def test_numeric_positions_and_unknown_last(self):
@@ -120,6 +120,25 @@ class Changes(unittest.TestCase):
         self.assertFalse(self.scan(1,"a",True))
         self.assertFalse(self.scan(0,""))
         self.assertEqual(len(self.scan(1,"b")),1)
+
+    def test_added_count_uses_confirmed_barcodes(self):
+        import fgmon as f
+        self.scan(2, "ab", True)
+        msg = f.format_alert_text(self.scan(4, "abcd")[0])
+        self.assertIn("本次新增 2 条  批次作废总数 4 条", msg)
+        self.assertIn("条码 c、d", msg)
+        # One old barcode disappears, so the net increase is only one.
+        msg = f.format_alert_text(self.scan(5, "bcdef")[0])
+        self.assertIn("本次新增 2 条  批次作废总数 5 条", msg)
+
+    def test_unknown_added_count(self):
+        import fgmon as f
+        self.scan(1, "", True)
+        for bars, reason in [("", "正在补查明细"), ("ab", "无法区分新增")]:
+            msg = f.format_alert_text(self.scan(2, bars)[0])
+            self.assertIn("批次作废总数 2 条", msg)
+            self.assertIn(reason, msg)
+            self.assertNotIn("本次新增", msg)
 
     def test_same_order(self):
         self.scan(1,"a",True)

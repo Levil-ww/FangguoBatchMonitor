@@ -384,9 +384,14 @@ def format_alert_text(alert):
             group["barcodes"][barcode] = str(order.get("position") or "—")
 
     positions = [p for group in groups for p in group["barcodes"].values()]
-    head = "%s  批次 %s  序号 %s · 当前作废 %d 条  %s" % (
-        stamp, alert.get("batchNo", ""), "、".join(positions) or "—",
-        alert.get("voidCount", 0), alert.get("note", ""))
+    note = alert.get("note", "")
+    summary = "批次作废总数 %d 条" % alert.get("voidCount", 0)
+    if note == "新增条码" and positions:
+        summary = "本次新增 %d 条  " % len(positions) + summary
+    elif note:
+        summary += "  " + note
+    head = "%s  批次 %s  序号 %s · %s" % (
+        stamp, alert.get("batchNo", ""), "、".join(positions) or "—", summary)
     labels = []
     for group in groups:
         if group["barcodes"]:
